@@ -1,0 +1,16 @@
+appId: com.todograph.app
+productName: TODOGraph
+asar: true
+directories:
+  output: dist
+files:
+  - out/**/*
+  - '!node_modules/**/*'
+win:
+  signAndEditExecutable: false
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: TODOGraph-${version}-portable.exe
