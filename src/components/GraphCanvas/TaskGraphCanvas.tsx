@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyNodeChanges,
   Background,
@@ -10,13 +10,21 @@ import {
   type NodeChange,
   type OnNodeDrag
 } from '@xyflow/react';
-import { Plus } from 'lucide-react';
+import { Check, LayoutGrid, Lightbulb, Maximize2, Plus, X } from 'lucide-react';
+import type { Point } from '../../domain/types';
 import { getActiveBoard, useAppStore } from '../../store/useAppStore';
 import { CanvasControls } from './CanvasControls';
 import { MajorTaskNode, type MajorFlowNode } from './MajorTaskNode';
 import { SubtaskNode, type SubtaskFlowNode } from './SubtaskNode';
 
 type TaskFlowNode = MajorFlowNode | SubtaskFlowNode;
+
+interface CanvasContextMenuState {
+  x: number;
+  y: number;
+  flowPosition: Point;
+  creating: boolean;
+}
 
 const nodeTypes = {
   majorTask: MajorTaskNode,
@@ -33,9 +41,17 @@ function TaskGraphCanvasInner() {
   const autoLayoutActiveBoard = useAppStore((s) => s.autoLayoutActiveBoard);
   const addMajorTask = useAppStore((s) => s.addMajorTask);
   const requestFocusMajorTask = useAppStore((s) => s.requestFocusMajorTask);
+  const isIdeaPoolOpen = useAppStore((s) => s.isIdeaPoolOpen);
+  const setIdeaPoolOpen = useAppStore((s) => s.setIdeaPoolOpen);
+  const ideaCount = (workspace.ideas ?? []).length;
 
   const activeBoard = getActiveBoard(workspace);
   const rf = useReactFlow();
+  const paneRef = useRef<HTMLElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+
+  const [contextMenu, setContextMenu] = useState<CanvasContextMenuState | null>(null);
+  const [newTaskTitle, setNewTaskTitle] = useState('');
 
   const derivedNodes = useMemo<TaskFlowNode[]>(() => {
     const list: TaskFlowNode[] = [];
@@ -48,7 +64,8 @@ function TaskGraphCanvasInner() {
       });
 
       if (!major.collapsed) {
-        for (const sub of major.subtasks) {
+        const siblingCount = major.subtasks.length;
+        major.subtasks.forEach((sub, index) => {
           list.push({
             id: sub.id,
             type: 'subtask',
@@ -56,10 +73,12 @@ function TaskGraphCanvasInner() {
             data: {
               majorTaskId: major.id,
               subtask: sub,
-              color: major.color
+              color: major.color,
+              index,
+              siblingCount
             }
           });
-        }
+        });
       }
     }
     return list;
@@ -101,6 +120,17 @@ function TaskGraphCanvasInner() {
     setNodes((prev) => applyNodeChanges(changes, prev));
   }, []);
 
+  const handleAutoLayout = useCallback(() => {
+    const measuredHeights: Record<string, number> = {};
+    for (const node of rf.getNodes()) {
+      const h = node.measured?.height;
+      if (typeof h === 'number' && Number.isFinite(h) && h > 0) {
+        measuredHeights[node.id] = h;
+      }
+    }
+    autoLayoutActiveBoard(measuredHeights);
+  }, [rf, autoLayoutActiveBoard]);
+
   const handleNodeDragStop: OnNodeDrag<TaskFlowNode> = useCallback(
     (_event, node) => {
       if (node.type === 'majorTask') {
@@ -111,6 +141,78 @@ function TaskGraphCanvasInner() {
     },
     [updateMajorTaskPosition, updateSubtaskPosition]
   );
+
+  const handleCanvasContextMenu = useCallback(
+    (event: React.MouseEvent<HTMLElement>) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.closest(
+          '.react-flow__node, .canvas-toolbar, .canvas-idea-trigger, .canvas-context-menu, .canvas-empty-card'
+        )
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      const paneRect = paneRef.current?.getBoundingClientRect();
+      const menuWidth = 256;
+      const menuHeight = 148;
+      const rawX = paneRect ? event.clientX - paneRect.left : event.clientX;
+      const rawY = paneRect ? event.clientY - paneRect.top : event.clientY;
+      const clampedX = paneRect
+        ? Math.max(12, Math.min(rawX, paneRect.width - menuWidth - 12))
+        : rawX;
+      const clampedY = paneRect
+        ? Math.max(12, Math.min(rawY, paneRect.height - menuHeight - 12))
+        : rawY;
+
+      const flowPosition = rf.screenToFlowPosition({
+        x: event.clientX,
+        y: event.clientY
+      });
+
+      setNewTaskTitle('');
+      setContextMenu({
+        x: Math.round(clampedX),
+        y: Math.round(clampedY),
+        flowPosition,
+        creating: false
+      });
+    },
+    [rf]
+  );
+
+  const closeContextMenu = useCallback(() => {
+    setContextMenu(null);
+    setNewTaskTitle('');
+  }, []);
+
+  const commitContextCreate = useCallback(() => {
+    if (!contextMenu) return;
+    const cleaned = newTaskTitle.trim();
+    if (cleaned) {
+      addMajorTask(cleaned, contextMenu.flowPosition);
+    }
+    closeContextMenu();
+  }, [contextMenu, newTaskTitle, addMajorTask, closeContextMenu]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        closeContextMenu();
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeContextMenu();
+    };
+    window.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [contextMenu, closeContextMenu]);
 
   // Smoothly focus a major task branch when clicked in the left sidebar
   useEffect(() => {
@@ -137,23 +239,30 @@ function TaskGraphCanvasInner() {
     return () => clearTimeout(timer);
   }, [focusRequest, activeBoard.majorTasks, rf]);
 
-  // Fit graph to viewport on hydration, board switch, auto-layout, and batch insert
+  // Fit graph to viewport on hydration, board switch, auto-layout, drawer toggle, and batch insert
   useEffect(() => {
     if (activeBoard.majorTasks.length === 0) return;
     const timer = setTimeout(() => {
-      void rf.fitView({ padding: 0.18, duration: 320, maxZoom: 1.1 });
-    }, 40);
+      void rf.fitView({ padding: 0.18, duration: 300, maxZoom: 1.1 });
+    }, 60);
     return () => clearTimeout(timer);
-  }, [fitViewSeq, activeBoard.id, rf]);
+  }, [fitViewSeq, activeBoard.id, isIdeaPoolOpen, rf]);
 
   return (
-    <main className="canvas-pane" aria-label="任务图画布">
+    <main
+      className="canvas-pane"
+      ref={paneRef}
+      aria-label="任务图画布"
+      onContextMenu={handleCanvasContextMenu}
+    >
       <ReactFlow
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
         onNodesChange={handleNodesChange}
         onNodeDragStop={handleNodeDragStop}
+        onPaneClick={closeContextMenu}
+        onMoveStart={closeContextMenu}
         nodesConnectable={false}
         elementsSelectable
         minZoom={0.25}
@@ -170,12 +279,94 @@ function TaskGraphCanvasInner() {
         />
       </ReactFlow>
 
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          className="canvas-context-menu"
+          role="menu"
+          aria-label="画布右键菜单"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+        >
+          {contextMenu.creating ? (
+            <div className="canvas-context-create">
+              <div className="canvas-context-create-label">在此处新建大任务</div>
+              <div className="canvas-context-create-row">
+                <input
+                  className="manual-add-input"
+                  autoFocus
+                  value={newTaskTitle}
+                  placeholder="输入大任务名称，回车创建..."
+                  onChange={(e) => setNewTaskTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitContextCreate();
+                    if (e.key === 'Escape') closeContextMenu();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={commitContextCreate}
+                  title="确认创建"
+                  aria-label="确认创建大任务"
+                >
+                  <Check size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={closeContextMenu}
+                  title="取消"
+                  aria-label="取消创建大任务"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="dropdown-item"
+                onClick={() =>
+                  setContextMenu((prev) => (prev ? { ...prev, creating: true } : null))
+                }
+              >
+                <Plus size={14} style={{ color: 'var(--accent)' }} />
+                <span>在此处新建大任务</span>
+              </button>
+              <button
+                type="button"
+                className="dropdown-item"
+                onClick={() => {
+                  closeContextMenu();
+                  handleAutoLayout();
+                }}
+              >
+                <LayoutGrid size={14} />
+                <span>自动整理布局</span>
+              </button>
+              <button
+                type="button"
+                className="dropdown-item"
+                onClick={() => {
+                  closeContextMenu();
+                  void rf.fitView({ padding: 0.18, duration: 280, maxZoom: 1.1 });
+                }}
+              >
+                <Maximize2 size={14} />
+                <span>适应画布视野</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {activeBoard.majorTasks.length === 0 && (
         <div className="canvas-empty-overlay">
           <div className="canvas-empty-card">
             <h3>开始构建你的任务图</h3>
             <p>
-              在左下角输入自然语言目标由 AI 自动拆解，或直接添加一个大任务节点开始规划进度。
+              在画布任意空白处<strong>右键</strong>即可新建大任务，或在左下角输入目标由 AI 自动拆解。
             </p>
             <button
               type="button"
@@ -192,11 +383,24 @@ function TaskGraphCanvasInner() {
         </div>
       )}
 
+      {!isIdeaPoolOpen && (
+        <button
+          type="button"
+          className="canvas-idea-trigger"
+          onClick={() => setIdeaPoolOpen(true)}
+          title="展开灵感池记录编辑区"
+        >
+          <Lightbulb size={15} style={{ color: 'var(--warning)' }} />
+          <span>灵感池</span>
+          <span className="major-ratio-badge">{ideaCount}</span>
+        </button>
+      )}
+
       <CanvasControls
         onZoomOut={() => void rf.zoomOut({ duration: 180 })}
         onZoomIn={() => void rf.zoomIn({ duration: 180 })}
         onFitView={() => void rf.fitView({ padding: 0.18, duration: 280, maxZoom: 1.1 })}
-        onAutoLayout={autoLayoutActiveBoard}
+        onAutoLayout={handleAutoLayout}
       />
     </main>
   );

@@ -1,20 +1,36 @@
-import { useEffect } from 'react';
+import { useEffect, type CSSProperties } from 'react';
 import { TaskGraphCanvas } from './components/GraphCanvas/TaskGraphCanvas';
+import { IdeaPoolPanel } from './components/IdeaPool/IdeaPoolPanel';
 import { LeftSidebar } from './components/LeftSidebar/LeftSidebar';
+import { MiniPinnedView } from './components/MiniView/MiniPinnedView';
 import { AiPreviewModal } from './components/Modals/AiPreviewModal';
 import { AiSettingsModal } from './components/Modals/AiSettingsModal';
 import { ConfirmDeleteModal } from './components/Modals/ConfirmDeleteModal';
 import { NoticeBanner } from './components/Modals/NoticeBanner';
+import { DEFAULT_SUBTASK_CARD_WIDTH } from './domain/types';
 import { useAppStore } from './store/useAppStore';
 
 export function App() {
   const theme = useAppStore((s) => s.workspace.theme);
+  const subtaskCardWidth = useAppStore(
+    (s) => s.workspace.subtaskCardWidth ?? DEFAULT_SUBTASK_CARD_WIDTH
+  );
+  const pinMode = useAppStore((s) => s.pinMode);
+  const isIdeaPoolOpen = useAppStore((s) => s.isIdeaPoolOpen);
   const hydrate = useAppStore((s) => s.hydrate);
   const flushSave = useAppStore((s) => s.flushSave);
+  const syncPinMode = useAppStore((s) => s.syncPinMode);
 
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  useEffect(() => {
+    const unsubscribe = window.todographApi?.window?.onPinModeChanged((mode) => {
+      syncPinMode(mode);
+    });
+    return () => unsubscribe?.();
+  }, [syncPinMode]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -28,10 +44,25 @@ export function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [flushSave]);
 
+  const shellStyle = {
+    '--subtask-card-width': `${subtaskCardWidth}px`
+  } as CSSProperties;
+
   return (
-    <div className="app-shell" data-theme={theme}>
-      <LeftSidebar />
-      <TaskGraphCanvas />
+    <div
+      className={`app-shell${pinMode === 'mini' ? ' is-mini' : ''}`}
+      data-theme={theme}
+      style={shellStyle}
+    >
+      {pinMode === 'mini' ? (
+        <MiniPinnedView />
+      ) : (
+        <>
+          <LeftSidebar />
+          <TaskGraphCanvas />
+          {isIdeaPoolOpen && <IdeaPoolPanel />}
+        </>
+      )}
       <AiSettingsModal />
       <AiPreviewModal />
       <ConfirmDeleteModal />

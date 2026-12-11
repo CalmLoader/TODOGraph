@@ -34,6 +34,11 @@ function createMockApi(): {
       saveSettings: vi.fn().mockResolvedValue({ ok: true }),
       generateTasks: generateSpy,
       breakdownMajorTask: breakdownSpy
+    },
+    window: {
+      getPinMode: vi.fn().mockResolvedValue('off'),
+      setPinMode: vi.fn().mockImplementation(async (mode) => mode),
+      onPinModeChanged: vi.fn().mockReturnValue(() => {})
     }
   };
 
@@ -179,5 +184,106 @@ describe('useAppStore', () => {
     store.getState().requestDeleteMajorTask(firstMajor.id);
     store.getState().confirmPendingDelete();
     expect(getActiveBoard(store.getState().workspace).majorTasks).toHaveLength(majorCountBefore - 1);
+  });
+
+  it('supports idea pool CRUD, promotion to major task, delete confirmation, and window pin modes', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const initialIdeaCount = store.getState().workspace.ideas.length;
+    const ideaId = store.getState().addIdea('做一个桌面悬浮灵感池');
+    expect(ideaId).toBeTruthy();
+    expect(store.getState().workspace.ideas).toHaveLength(initialIdeaCount + 1);
+
+    store.getState().updateIdea(ideaId!, '做一个桌面悬浮灵感池与快捷键');
+    expect(store.getState().workspace.ideas[0].content).toBe('做一个桌面悬浮灵感池与快捷键');
+
+    const beforeMajors = getActiveBoard(store.getState().workspace).majorTasks.length;
+    store.getState().promoteIdeaToMajorTask(ideaId!);
+    expect(getActiveBoard(store.getState().workspace).majorTasks).toHaveLength(beforeMajors + 1);
+
+    // Delete idea requires confirmation
+    store.getState().requestDeleteIdea(ideaId!);
+    expect(store.getState().pendingDelete?.kind).toBe('idea');
+    store.getState().cancelPendingDelete();
+    expect(store.getState().workspace.ideas).toHaveLength(initialIdeaCount + 1);
+
+    store.getState().requestDeleteIdea(ideaId!);
+    store.getState().confirmPendingDelete();
+    expect(store.getState().workspace.ideas).toHaveLength(initialIdeaCount);
+
+    // Pin mode transitions: off -> normal -> mini -> off
+    expect(store.getState().pinMode).toBe('off');
+    await store.getState().setPinMode('normal');
+    expect(store.getState().pinMode).toBe('normal');
+    await store.getState().setPinMode('mini');
+    expect(store.getState().pinMode).toBe('mini');
+    await store.getState().setPinMode('off');
+    expect(store.getState().pinMode).toBe('off');
+  });
+
+  it('supports adding a major task at custom canvas coordinates and reordering major tasks with layout sync', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const customId = store.getState().addMajorTask('右键创建的大任务', { x: 520.4, y: 240.6 });
+    expect(customId).toBeTruthy();
+
+    const afterAdd = getActiveBoard(store.getState().workspace).majorTasks;
+    const added = afterAdd.find((m) => m.id === customId)!;
+    expect(added.position).toEqual({ x: 520, y: 241 });
+
+    // Move the newly added last task before the first task
+    const firstId = afterAdd[0].id;
+    store.getState().reorderMajorTasks(customId!, firstId, 'before');
+
+    const reordered = getActiveBoard(store.getState().workspace).majorTasks;
+    expect(reordered[0].id).toBe(customId);
+    expect(reordered[1].id).toBe(firstId);
+    // Canvas vertical coordinates reflect the new top-to-bottom order
+    expect(reordered[0].position.y).toBeLessThan(reordered[1].position.y);
+
+    // Move it after the second task (now index 1)
+    store.getState().reorderMajorTasks(customId!, firstId, 'after');
+    const reorderedAgain = getActiveBoard(store.getState().workspace).majorTasks;
+    expect(reorderedAgain[0].id).toBe(firstId);
+    expect(reorderedAgain[1].id).toBe(customId);
+    expect(reorderedAgain[0].position.y).toBeLessThan(reorderedAgain[1].position.y);
+  });
+
+  it('supports reordering subtasks via drag-reorder and up/down move while swapping canvas vertical slots', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const firstMajor = getActiveBoard(store.getState().workspace).majorTasks[0];
+    const [s1, s2, s3] = firstMajor.subtasks;
+    expect(s1.position.y).toBeLessThan(s2.position.y);
+    expect(s2.position.y).toBeLessThan(s3.position.y);
+
+    // Move third subtask before first subtask
+    store.getState().reorderSubtasks(firstMajor.id, s3.id, s1.id, 'before');
+    const afterDrag = getActiveBoard(store.getState().workspace).majorTasks[0].subtasks;
+    expect(afterDrag.map((s) => s.id)).toEqual([s3.id, s1.id, s2.id]);
+    expect(afterDrag[0].position.y).toBeLessThan(afterDrag[1].position.y);
+    expect(afterDrag[1].position.y).toBeLessThan(afterDrag[2].position.y);
+
+    // Move first subtask down one slot
+    store.getState().moveSubtask(firstMajor.id, s3.id, 'down');
+    const afterMoveDown = getActiveBoard(store.getState().workspace).majorTasks[0].subtasks;
+    expect(afterMoveDown.map((s) => s.id)).toEqual([s1.id, s3.id, s2.id]);
+
+    // Move it back up
+    store.getState().moveSubtask(firstMajor.id, s3.id, 'up');
+    const afterMoveUp = getActiveBoard(store.getState().workspace).majorTasks[0].subtasks;
+    expect(afterMoveUp.map((s) => s.id)).toEqual([s3.id, s1.id, s2.id]);
+
+    // Update subtask card width (clamped to [240, 640])
+    store.getState().setSubtaskCardWidth(480);
+    expect(store.getState().workspace.subtaskCardWidth).toBe(480);
+    store.getState().setSubtaskCardWidth(9999);
+    expect(store.getState().workspace.subtaskCardWidth).toBe(640);
   });
 });

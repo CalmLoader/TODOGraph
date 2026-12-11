@@ -24,7 +24,12 @@ export function ConfirmDeleteModal() {
 
   if (!pendingDelete) return null;
 
-  const isMajor = pendingDelete.kind === 'major';
+  const modalHeading =
+    pendingDelete.kind === 'major'
+      ? '确认删除大任务'
+      : pendingDelete.kind === 'subtask'
+        ? '确认删除小任务'
+        : '确认删除灵感';
 
   return (
     <div
@@ -40,7 +45,7 @@ export function ConfirmDeleteModal() {
         <div className="modal-header">
           <h2 className="modal-title">
             <AlertTriangle size={17} style={{ color: 'var(--danger)' }} />
-            <span>{isMajor ? '确认删除大任务' : '确认删除小任务'}</span>
+            <span>{modalHeading}</span>
           </h2>
           <button
             type="button"
@@ -54,20 +59,32 @@ export function ConfirmDeleteModal() {
 
         <div className="modal-body" style={{ gap: 10 }}>
           <div style={{ fontSize: 13.5, lineHeight: 1.55, color: 'var(--text-primary)' }}>
-            {isMajor ? (
+            {pendingDelete.kind === 'major' ? (
               <>
                 确定要删除大任务 <strong>「{pendingDelete.title}」</strong> 吗？
               </>
-            ) : (
+            ) : pendingDelete.kind === 'subtask' ? (
               <>
                 确定要删除「{pendingDelete.parentTitle}」下的小任务{' '}
                 <strong>「{pendingDelete.title}」</strong> 吗？
               </>
+            ) : (
+              <>
+                确定要删除灵感记录 <strong>「{pendingDelete.preview}」</strong> 吗？
+              </>
             )}
           </div>
 
-          <div className="form-hint" style={{ color: isMajor && pendingDelete.subtaskCount > 0 ? 'var(--danger)' : undefined }}>
-            {isMajor && pendingDelete.subtaskCount > 0
+          <div
+            className="form-hint"
+            style={{
+              color:
+                pendingDelete.kind === 'major' && pendingDelete.subtaskCount > 0
+                  ? 'var(--danger)'
+                  : undefined
+            }}
+          >
+            {pendingDelete.kind === 'major' && pendingDelete.subtaskCount > 0
               ? `此操作将一并删除该大任务下的 ${pendingDelete.subtaskCount} 个小任务，删除后无法撤销。`
               : '删除后无法撤销。'}
           </div>

@@ -1,4 +1,14 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  screen,
+  Tray,
+  type Rectangle
+} from 'electron';
 import { join } from 'path';
 import { computeBoardProgress } from '../src/domain/progress';
 import type {
@@ -7,6 +17,7 @@ import type {
   ExportBackupResult,
   GenerateTasksRequest,
   ImportBackupResult,
+  PinMode,
   ThemeMode,
   WorkspaceData
 } from '../src/domain/types';
@@ -14,10 +25,17 @@ import { AiService } from './aiService';
 import { LocalStorageService } from './storage';
 import { createTrayIconPng } from './trayIcon';
 
+const NORMAL_MIN_SIZE = { width: 980, height: 640 };
+const MINI_MIN_SIZE = { width: 280, height: 320 };
+const DEFAULT_MINI_SIZE = { width: 332, height: 470 };
+
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let isCloseDialogOpen = false;
+let pinMode: PinMode = 'off';
+let normalBounds: Rectangle | null = null;
+let miniBounds: Rectangle | null = null;
 let storageService: LocalStorageService;
 const aiService = new AiService();
 
@@ -63,12 +81,66 @@ function showFromTray(): void {
   mainWindow.focus();
 }
 
-function createTray(): void {
-  if (tray && !tray.isDestroyed()) return;
-  const icon = getAppIcon().resize({ width: 16, height: 16 });
-  tray = new Tray(icon);
-  tray.setToolTip('TODOGraph');
+function computeDefaultMiniBounds(win: BrowserWindow): Rectangle {
+  const display = screen.getDisplayMatching(win.getBounds());
+  const area = display.workArea;
+  const width = Math.min(DEFAULT_MINI_SIZE.width, area.width - 32);
+  const height = Math.min(DEFAULT_MINI_SIZE.height, area.height - 48);
+  return {
+    x: Math.round(area.x + area.width - width - 24),
+    y: Math.round(area.y + 24),
+    width,
+    height
+  };
+}
 
+function applyPinMode(nextMode: PinMode): PinMode {
+  const validMode: PinMode =
+    nextMode === 'normal' || nextMode === 'mini' ? nextMode : 'off';
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pinMode = validMode;
+    refreshTrayMenu();
+    return pinMode;
+  }
+
+  const prevMode = pinMode;
+
+  if (validMode === 'mini' && prevMode !== 'mini') {
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    }
+    normalBounds = mainWindow.getBounds();
+    mainWindow.setMinimumSize(MINI_MIN_SIZE.width, MINI_MIN_SIZE.height);
+    const target = miniBounds ?? computeDefaultMiniBounds(mainWindow);
+    mainWindow.setBounds(target, true);
+    mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    showFromTray();
+  } else if (validMode !== 'mini' && prevMode === 'mini') {
+    miniBounds = mainWindow.getBounds();
+    mainWindow.setMinimumSize(NORMAL_MIN_SIZE.width, NORMAL_MIN_SIZE.height);
+    if (normalBounds) {
+      mainWindow.setBounds(normalBounds, true);
+    }
+    mainWindow.setAlwaysOnTop(validMode === 'normal', 'screen-saver');
+    showFromTray();
+  } else {
+    mainWindow.setAlwaysOnTop(validMode !== 'off', 'screen-saver');
+    if (validMode !== 'off') {
+      showFromTray();
+    }
+  }
+
+  pinMode = validMode;
+  refreshTrayMenu();
+  if (!mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('window:pinModeChanged', pinMode);
+  }
+  return pinMode;
+}
+
+function refreshTrayMenu(): void {
+  if (!tray || tray.isDestroyed()) return;
   const contextMenu = Menu.buildFromTemplate([
     {
       label: '显示主窗口',
@@ -77,6 +149,31 @@ function createTray(): void {
     {
       label: '最小化到托盘',
       click: () => hideToTray()
+    },
+    { type: 'separator' },
+    {
+      label: '取消置顶',
+      type: 'radio',
+      checked: pinMode === 'off',
+      click: () => {
+        applyPinMode('off');
+      }
+    },
+    {
+      label: '置顶（保持当前样式）',
+      type: 'radio',
+      checked: pinMode === 'normal',
+      click: () => {
+        applyPinMode('normal');
+      }
+    },
+    {
+      label: '置顶（缩略图模式）',
+      type: 'radio',
+      checked: pinMode === 'mini',
+      click: () => {
+        applyPinMode('mini');
+      }
     },
     { type: 'separator' },
     {
@@ -89,6 +186,14 @@ function createTray(): void {
   ]);
 
   tray.setContextMenu(contextMenu);
+}
+
+function createTray(): void {
+  if (tray && !tray.isDestroyed()) return;
+  const icon = getAppIcon().resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip('TODOGraph');
+  refreshTrayMenu();
 
   tray.on('click', () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -236,14 +341,22 @@ function registerIpcHandlers(): void {
     const settings = await storageService.loadAiSettings();
     return aiService.breakdownMajorTask(settings, request);
   });
+
+  ipcMain.handle('window:getPinMode', async () => {
+    return pinMode;
+  });
+
+  ipcMain.handle('window:setPinMode', async (_event, mode: PinMode) => {
+    return applyPinMode(mode);
+  });
 }
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
-    minWidth: 980,
-    minHeight: 640,
+    minWidth: NORMAL_MIN_SIZE.width,
+    minHeight: NORMAL_MIN_SIZE.height,
     title: 'TODOGraph',
     icon: getAppIcon(),
     backgroundColor: '#0b1120',

@@ -5,6 +5,15 @@ export interface Point {
 
 export type ThemeMode = 'dark' | 'light';
 
+export type PinMode = 'off' | 'normal' | 'mini';
+
+export interface IdeaItem {
+  id: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Subtask {
   id: string;
   title: string;
@@ -31,11 +40,22 @@ export interface Board {
   majorTasks: MajorTask[];
 }
 
+export const DEFAULT_SUBTASK_CARD_WIDTH = 360;
+export const MIN_SUBTASK_CARD_WIDTH = 240;
+export const MAX_SUBTASK_CARD_WIDTH = 640;
+
+export function clampSubtaskCardWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_SUBTASK_CARD_WIDTH;
+  return Math.max(MIN_SUBTASK_CARD_WIDTH, Math.min(MAX_SUBTASK_CARD_WIDTH, Math.round(width)));
+}
+
 export interface WorkspaceData {
   schemaVersion: 1;
   activeBoardId: string;
   theme: ThemeMode;
+  subtaskCardWidth: number;
   boards: Board[];
+  ideas: IdeaItem[];
 }
 
 export interface WorkspaceBackup {
@@ -43,6 +63,7 @@ export interface WorkspaceBackup {
   exportedAt: string;
   activeBoardId: string;
   boards: Board[];
+  ideas: IdeaItem[];
 }
 
 export interface AiSettings {
@@ -109,6 +130,11 @@ export interface TodographApi {
     breakdownMajorTask: (
       request: BreakdownMajorTaskRequest
     ) => Promise<AiResult<string[]>>;
+  };
+  window: {
+    getPinMode: () => Promise<PinMode>;
+    setPinMode: (mode: PinMode) => Promise<PinMode>;
+    onPinModeChanged: (listener: (mode: PinMode) => void) => () => void;
   };
 }
 

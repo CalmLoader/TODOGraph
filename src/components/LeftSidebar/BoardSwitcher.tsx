@@ -3,9 +3,13 @@ import {
   Check,
   Download,
   FolderPlus,
+  Lightbulb,
+  Minimize2,
   Moon,
   MoreVertical,
   Pencil,
+  Pin,
+  PinOff,
   Settings2,
   Sun,
   Trash2,
@@ -17,11 +21,15 @@ import { getActiveBoard, useAppStore } from '../../store/useAppStore';
 export function BoardSwitcher() {
   const workspace = useAppStore((s) => s.workspace);
   const aiSettings = useAppStore((s) => s.aiSettings);
+  const pinMode = useAppStore((s) => s.pinMode);
+  const isIdeaPoolOpen = useAppStore((s) => s.isIdeaPoolOpen);
   const createBoard = useAppStore((s) => s.createBoard);
   const switchBoard = useAppStore((s) => s.switchBoard);
   const renameBoard = useAppStore((s) => s.renameBoard);
   const deleteBoard = useAppStore((s) => s.deleteBoard);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
+  const setPinMode = useAppStore((s) => s.setPinMode);
+  const toggleIdeaPool = useAppStore((s) => s.toggleIdeaPool);
   const openAiSettings = useAppStore((s) => s.openAiSettings);
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
@@ -29,22 +37,28 @@ export function BoardSwitcher() {
   const activeBoard = getActiveBoard(workspace);
   const canDelete = workspace.boards.length > 1;
   const aiConfigured = Boolean(aiSettings.baseUrl.trim() && aiSettings.model.trim());
+  const ideaCount = (workspace.ideas ?? []).length;
 
   const [mode, setMode] = useState<'idle' | 'create' | 'rename'>('idle');
   const [draftName, setDraftName] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [pinMenuOpen, setPinMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const pinMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !pinMenuOpen) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setMenuOpen(false);
       }
+      if (pinMenuRef.current && !pinMenuRef.current.contains(event.target as Node)) {
+        setPinMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', handleClickOutside);
     return () => window.removeEventListener('mousedown', handleClickOutside);
-  }, [menuOpen]);
+  }, [menuOpen, pinMenuOpen]);
 
   const startCreate = () => {
     setDraftName('');
@@ -82,6 +96,81 @@ export function BoardSwitcher() {
         </div>
 
         <div className="icon-btn-group">
+          <div className="popover-wrap" ref={pinMenuRef}>
+            <button
+              type="button"
+              className={`icon-btn${pinMode !== 'off' ? ' active-pin' : ''}`}
+              onClick={() => {
+                setPinMenuOpen((prev) => !prev);
+                setMenuOpen(false);
+              }}
+              title={
+                pinMode === 'normal'
+                  ? '已置顶（保持当前样式），点击切换'
+                  : pinMode === 'mini'
+                    ? '已置顶（缩略图模式），点击切换'
+                    : '窗口置顶模式'
+              }
+              aria-label="窗口置顶模式"
+            >
+              <Pin size={15} />
+            </button>
+
+            {pinMenuOpen && (
+              <div className="dropdown-menu" role="menu" style={{ minWidth: 190 }}>
+                <button
+                  type="button"
+                  className="dropdown-item"
+                  onClick={() => {
+                    setPinMenuOpen(false);
+                    void setPinMode('normal');
+                  }}
+                >
+                  <Pin size={14} style={{ color: 'var(--accent)' }} />
+                  <span style={{ flex: 1 }}>置顶（当前样式）</span>
+                  {pinMode === 'normal' && <Check size={14} style={{ color: 'var(--accent)' }} />}
+                </button>
+                <button
+                  type="button"
+                  className="dropdown-item"
+                  onClick={() => {
+                    setPinMenuOpen(false);
+                    void setPinMode('mini');
+                  }}
+                >
+                  <Minimize2 size={14} style={{ color: '#a78bfa' }} />
+                  <span style={{ flex: 1 }}>置顶（缩略图模式）</span>
+                  {pinMode === 'mini' && <Check size={14} style={{ color: 'var(--accent)' }} />}
+                </button>
+                <button
+                  type="button"
+                  className="dropdown-item"
+                  disabled={pinMode === 'off'}
+                  onClick={() => {
+                    setPinMenuOpen(false);
+                    void setPinMode('off');
+                  }}
+                >
+                  <PinOff size={14} />
+                  <span style={{ flex: 1 }}>取消置顶</span>
+                  {pinMode === 'off' && <Check size={14} />}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className={`icon-btn${isIdeaPoolOpen ? ' active-idea' : ''}`}
+            onClick={toggleIdeaPool}
+            title={isIdeaPoolOpen ? '收起灵感池' : `打开灵感池 (${ideaCount})`}
+            aria-label="切换灵感池"
+            style={{ position: 'relative' }}
+          >
+            <Lightbulb size={15} />
+            {ideaCount > 0 && <span className="icon-badge-dot" />}
+          </button>
+
           <button
             type="button"
             className="icon-btn"
@@ -96,7 +185,7 @@ export function BoardSwitcher() {
             type="button"
             className="icon-btn"
             onClick={openAiSettings}
-            title={aiConfigured ? `AI 已配置 (${aiSettings.model})` : '配置 AI 模型接口'}
+            title={aiConfigured ? `应用与 AI 设置 (${aiSettings.model})` : '应用与 AI 设置'}
             aria-label="AI 设置"
             style={{ position: 'relative' }}
           >
@@ -120,7 +209,10 @@ export function BoardSwitcher() {
             <button
               type="button"
               className="icon-btn"
-              onClick={() => setMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setMenuOpen((prev) => !prev);
+                setPinMenuOpen(false);
+              }}
               title="更多操作与备份"
               aria-label="更多操作与备份"
             >

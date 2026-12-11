@@ -3,13 +3,17 @@ import {
   autoLayoutMajorTasks,
   computeNewMajorTaskPosition,
   computeNewSubtaskPosition,
-  layoutInsertedMajorTasks
+  layoutInsertedMajorTasks,
+  restackBranchSubtasks
 } from '../domain/layout';
 import {
+  clampSubtaskCardWidth,
   pickNextMajorTaskColor,
   type AiSettings,
   type Board,
+  type IdeaItem,
   type MajorTask,
+  type PinMode,
   type Point,
   type ThemeMode,
   type TodographApi,
@@ -62,12 +66,19 @@ export type PendingDeleteState =
       subtaskId: string;
       title: string;
       parentTitle: string;
+    }
+  | {
+      kind: 'idea';
+      ideaId: string;
+      preview: string;
     };
 
 export interface AppStoreState {
   workspace: WorkspaceData;
   hydrated: boolean;
   aiSettings: AiSettings;
+  pinMode: PinMode;
+  isIdeaPoolOpen: boolean;
   hoveredMajorTaskId: string | null;
   focusRequest: { majorTaskId: string; seq: number } | null;
   fitViewSeq: number;
@@ -86,10 +97,15 @@ export interface AppStoreState {
   renameBoard: (boardId: string, name: string) => void;
   deleteBoard: (boardId: string) => void;
 
-  addMajorTask: (title: string) => string | null;
+  addMajorTask: (title: string, customPosition?: Point) => string | null;
   renameMajorTask: (majorTaskId: string, title: string) => void;
   deleteMajorTask: (majorTaskId: string) => void;
   requestDeleteMajorTask: (majorTaskId: string) => void;
+  reorderMajorTasks: (
+    sourceId: string,
+    targetId: string,
+    placement: 'before' | 'after'
+  ) => void;
   toggleMajorTaskCompleted: (majorTaskId: string) => void;
   toggleMajorTaskCollapsed: (majorTaskId: string) => void;
   updateMajorTaskPosition: (majorTaskId: string, position: Point) => void;
@@ -99,16 +115,35 @@ export interface AppStoreState {
   toggleSubtaskCompleted: (majorTaskId: string, subtaskId: string) => void;
   deleteSubtask: (majorTaskId: string, subtaskId: string) => void;
   requestDeleteSubtask: (majorTaskId: string, subtaskId: string) => void;
+  reorderSubtasks: (
+    majorTaskId: string,
+    sourceSubtaskId: string,
+    targetSubtaskId: string,
+    placement: 'before' | 'after'
+  ) => void;
+  moveSubtask: (majorTaskId: string, subtaskId: string, direction: 'up' | 'down') => void;
   cancelPendingDelete: () => void;
   confirmPendingDelete: () => void;
   updateSubtaskPosition: (majorTaskId: string, subtaskId: string, position: Point) => void;
 
-  autoLayoutActiveBoard: () => void;
+  autoLayoutActiveBoard: (measuredHeights?: Record<string, number>) => void;
   setHoveredMajorTaskId: (majorTaskId: string | null) => void;
   requestFocusMajorTask: (majorTaskId: string) => void;
 
   toggleTheme: () => void;
   setTheme: (theme: ThemeMode) => void;
+  setSubtaskCardWidth: (width: number) => void;
+
+  setPinMode: (mode: PinMode) => Promise<void>;
+  syncPinMode: (mode: PinMode) => void;
+  toggleIdeaPool: () => void;
+  setIdeaPoolOpen: (open: boolean) => void;
+
+  addIdea: (content: string) => string | null;
+  updateIdea: (ideaId: string, content: string) => void;
+  deleteIdea: (ideaId: string) => void;
+  requestDeleteIdea: (ideaId: string) => void;
+  promoteIdeaToMajorTask: (ideaId: string) => void;
 
   openAiSettings: () => void;
   closeAiSettings: () => void;
@@ -207,6 +242,8 @@ export function createAppStore(
       workspace: createStarterWorkspace(),
       hydrated: false,
       aiSettings: { baseUrl: '', apiKey: '', model: '' },
+      pinMode: 'off',
+      isIdeaPoolOpen: false,
       hoveredMajorTaskId: null,
       focusRequest: null,
       fitViewSeq: 0,
@@ -224,14 +261,16 @@ export function createAppStore(
           return;
         }
         try {
-          const [loadResult, aiSettings] = await Promise.all([
+          const [loadResult, aiSettings, pinMode] = await Promise.all([
             api.workspace.load(),
-            api.ai.getSettings()
+            api.ai.getSettings(),
+            api.window?.getPinMode ? api.window.getPinMode() : Promise.resolve('off' as PinMode)
           ]);
 
           set({
             workspace: loadResult.workspace,
             aiSettings,
+            pinMode,
             hydrated: true,
             fitViewSeq: get().fitViewSeq + 1
           });
@@ -325,12 +364,16 @@ export function createAppStore(
         );
       },
 
-      addMajorTask: (title: string) => {
+      addMajorTask: (title: string, customPosition?: Point) => {
         const cleaned = title.trim();
         if (!cleaned) return null;
         const activeBoard = getActiveBoard(get().workspace);
         const id = generateId('major');
-        const position = computeNewMajorTaskPosition(activeBoard.majorTasks);
+        const position = customPosition
+          ? { x: Math.round(customPosition.x), y: Math.round(customPosition.y) }
+          : computeNewMajorTaskPosition(activeBoard.majorTasks, {
+              subtaskCardWidth: get().workspace.subtaskCardWidth
+            });
         const color = pickNextMajorTaskColor(activeBoard.majorTasks.length);
 
         const newTask: MajorTask = {
@@ -385,6 +428,38 @@ export function createAppStore(
         });
       },
 
+      reorderMajorTasks: (
+        sourceId: string,
+        targetId: string,
+        placement: 'before' | 'after'
+      ) => {
+        if (!sourceId || !targetId || sourceId === targetId) return;
+        mutateActiveBoard((board) => {
+          const sourceIndex = board.majorTasks.findIndex((mt) => mt.id === sourceId);
+          const targetExists = board.majorTasks.some((mt) => mt.id === targetId);
+          if (sourceIndex === -1 || !targetExists) return board;
+
+          const next = [...board.majorTasks];
+          const [moved] = next.splice(sourceIndex, 1);
+          const targetIndex = next.findIndex((mt) => mt.id === targetId);
+          if (targetIndex === -1) return board;
+
+          const insertIndex = placement === 'before' ? targetIndex : targetIndex + 1;
+          next.splice(insertIndex, 0, moved);
+
+          // Skip no-op reorder
+          const unchanged = next.every((mt, idx) => mt.id === board.majorTasks[idx]?.id);
+          if (unchanged) return board;
+
+          return {
+            ...board,
+            majorTasks: autoLayoutMajorTasks(next, {
+              subtaskCardWidth: get().workspace.subtaskCardWidth
+            })
+          };
+        });
+      },
+
       toggleMajorTaskCompleted: (majorTaskId: string) => {
         mutateActiveBoard((board) => ({
           ...board,
@@ -423,7 +498,9 @@ export function createAppStore(
         if (!parent) return null;
 
         const id = generateId('sub');
-        const position = computeNewSubtaskPosition(parent);
+        const position = computeNewSubtaskPosition(parent, {
+          subtaskCardWidth: get().workspace.subtaskCardWidth
+        });
         mutateActiveBoard((board) => ({
           ...board,
           majorTasks: board.majorTasks.map((mt) => {
@@ -507,6 +584,58 @@ export function createAppStore(
         });
       },
 
+      reorderSubtasks: (
+        majorTaskId: string,
+        sourceSubtaskId: string,
+        targetSubtaskId: string,
+        placement: 'before' | 'after'
+      ) => {
+        if (!sourceSubtaskId || !targetSubtaskId || sourceSubtaskId === targetSubtaskId) return;
+        mutateActiveBoard((board) => ({
+          ...board,
+          majorTasks: board.majorTasks.map((mt) => {
+            if (mt.id !== majorTaskId) return mt;
+            const sourceIdx = mt.subtasks.findIndex((st) => st.id === sourceSubtaskId);
+            const targetExists = mt.subtasks.some((st) => st.id === targetSubtaskId);
+            if (sourceIdx === -1 || !targetExists) return mt;
+
+            const next = [...mt.subtasks];
+            const [moved] = next.splice(sourceIdx, 1);
+            const targetIdx = next.findIndex((st) => st.id === targetSubtaskId);
+            if (targetIdx === -1) return mt;
+
+            const insertIdx = placement === 'before' ? targetIdx : targetIdx + 1;
+            next.splice(insertIdx, 0, moved);
+
+            if (next.every((st, idx) => st.id === mt.subtasks[idx]?.id)) return mt;
+
+            return {
+              ...mt,
+              subtasks: restackBranchSubtasks(next, {
+                subtaskCardWidth: get().workspace.subtaskCardWidth
+              })
+            };
+          })
+        }));
+      },
+
+      moveSubtask: (majorTaskId: string, subtaskId: string, direction: 'up' | 'down') => {
+        const activeBoard = getActiveBoard(get().workspace);
+        const parent = activeBoard.majorTasks.find((mt) => mt.id === majorTaskId);
+        if (!parent) return;
+        const idx = parent.subtasks.findIndex((st) => st.id === subtaskId);
+        if (idx === -1) return;
+        const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+        if (targetIdx < 0 || targetIdx >= parent.subtasks.length) return;
+        const targetId = parent.subtasks[targetIdx].id;
+        get().reorderSubtasks(
+          majorTaskId,
+          subtaskId,
+          targetId,
+          direction === 'up' ? 'before' : 'after'
+        );
+      },
+
       cancelPendingDelete: () => set({ pendingDelete: null }),
 
       confirmPendingDelete: () => {
@@ -514,8 +643,10 @@ export function createAppStore(
         if (!pending) return;
         if (pending.kind === 'major') {
           get().deleteMajorTask(pending.majorTaskId);
-        } else {
+        } else if (pending.kind === 'subtask') {
           get().deleteSubtask(pending.majorTaskId, pending.subtaskId);
+        } else {
+          get().deleteIdea(pending.ideaId);
         }
         set({ pendingDelete: null });
       },
@@ -537,11 +668,15 @@ export function createAppStore(
         }));
       },
 
-      autoLayoutActiveBoard: () => {
+      autoLayoutActiveBoard: (measuredHeights?: Record<string, number>) => {
+        const subtaskCardWidth = get().workspace.subtaskCardWidth;
         mutateActiveBoard(
           (board) => ({
             ...board,
-            majorTasks: autoLayoutMajorTasks(board.majorTasks)
+            majorTasks: autoLayoutMajorTasks(board.majorTasks, {
+              subtaskCardWidth,
+              measuredHeights
+            })
           }),
           { fitViewSeq: get().fitViewSeq + 1 }
         );
@@ -564,6 +699,119 @@ export function createAppStore(
       setTheme: (theme: ThemeMode) => {
         if (get().workspace.theme === theme) return;
         mutateWorkspace((ws) => ({ ...ws, theme }));
+      },
+
+      setSubtaskCardWidth: (width: number) => {
+        const clamped = clampSubtaskCardWidth(width);
+        if (get().workspace.subtaskCardWidth === clamped) return;
+        const now = new Date().toISOString();
+        mutateWorkspace(
+          (ws) => {
+            const activeId = getActiveBoard(ws).id;
+            return {
+              ...ws,
+              subtaskCardWidth: clamped,
+              boards: ws.boards.map((board) =>
+                board.id === activeId
+                  ? {
+                      ...board,
+                      updatedAt: now,
+                      majorTasks: autoLayoutMajorTasks(board.majorTasks, {
+                        subtaskCardWidth: clamped
+                      })
+                    }
+                  : board
+              )
+            };
+          },
+          { fitViewSeq: get().fitViewSeq + 1 }
+        );
+      },
+
+      setPinMode: async (mode: PinMode) => {
+        const api = getApi();
+        if (api?.window?.setPinMode) {
+          const applied = await api.window.setPinMode(mode);
+          set({ pinMode: applied });
+          return;
+        }
+        set({ pinMode: mode });
+      },
+
+      syncPinMode: (mode: PinMode) => {
+        if (get().pinMode === mode) return;
+        set({ pinMode: mode });
+      },
+
+      toggleIdeaPool: () => {
+        set({ isIdeaPoolOpen: !get().isIdeaPoolOpen });
+      },
+
+      setIdeaPoolOpen: (open: boolean) => {
+        set({ isIdeaPoolOpen: open });
+      },
+
+      addIdea: (content: string) => {
+        const cleaned = content.trim();
+        if (!cleaned) return null;
+        const now = new Date().toISOString();
+        const id = generateId('idea');
+        const newIdea: IdeaItem = {
+          id,
+          content: cleaned,
+          createdAt: now,
+          updatedAt: now
+        };
+        mutateWorkspace((ws) => ({
+          ...ws,
+          ideas: [newIdea, ...(ws.ideas ?? [])]
+        }));
+        return id;
+      },
+
+      updateIdea: (ideaId: string, content: string) => {
+        const cleaned = content.trim();
+        if (!cleaned) return;
+        const now = new Date().toISOString();
+        mutateWorkspace((ws) => ({
+          ...ws,
+          ideas: (ws.ideas ?? []).map((idea) =>
+            idea.id === ideaId ? { ...idea, content: cleaned, updatedAt: now } : idea
+          )
+        }));
+      },
+
+      deleteIdea: (ideaId: string) => {
+        mutateWorkspace((ws) => ({
+          ...ws,
+          ideas: (ws.ideas ?? []).filter((idea) => idea.id !== ideaId)
+        }));
+      },
+
+      requestDeleteIdea: (ideaId: string) => {
+        const target = (get().workspace.ideas ?? []).find((idea) => idea.id === ideaId);
+        if (!target) return;
+        const firstLine = target.content.split(/\r?\n/)[0] ?? target.content;
+        const preview = firstLine.length > 36 ? `${firstLine.slice(0, 36)}...` : firstLine;
+        set({
+          pendingDelete: {
+            kind: 'idea',
+            ideaId: target.id,
+            preview
+          }
+        });
+      },
+
+      promoteIdeaToMajorTask: (ideaId: string) => {
+        const target = (get().workspace.ideas ?? []).find((idea) => idea.id === ideaId);
+        if (!target) return;
+        const firstLine = target.content.split(/\r?\n/)[0]?.trim() || target.content.trim();
+        const title = firstLine.length > 60 ? `${firstLine.slice(0, 60)}...` : firstLine;
+        const id = get().addMajorTask(title);
+        if (id) {
+          get().requestFocusMajorTask(id);
+          get().showNotice('success', `已将灵感「${title}」添加为画布大任务。`);
+        }
       },
 
       openAiSettings: () => set({ isAiSettingsOpen: true }),
@@ -789,7 +1037,9 @@ export function createAppStore(
               }))
           }));
 
-          const positioned = layoutInsertedMajorTasks(activeBoard.majorTasks, incoming);
+          const positioned = layoutInsertedMajorTasks(activeBoard.majorTasks, incoming, {
+            subtaskCardWidth: get().workspace.subtaskCardWidth
+          });
 
           mutateActiveBoard(
             (board) => ({
@@ -816,7 +1066,9 @@ export function createAppStore(
               if (mt.id !== preview.majorTaskId) return mt;
               let working: MajorTask = { ...mt, collapsed: false };
               for (const sub of selectedSubs) {
-                const pos = computeNewSubtaskPosition(working);
+                const pos = computeNewSubtaskPosition(working, {
+                  subtaskCardWidth: get().workspace.subtaskCardWidth
+                });
                 working = {
                   ...working,
                   subtasks: [

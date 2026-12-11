@@ -100,4 +100,34 @@ describe('two-level deterministic layout', () => {
       inserted[0].subtasks[1].position.y + LAYOUT_CONSTANTS.SUBTASK_NODE_HEIGHT
     );
   });
+
+  it('prevents vertical overlap for tall multi-line subtasks and respects measured DOM heights', () => {
+    const longText =
+      '这是一段非常长非常长的子任务描述，用于测试自动整理布局时动态计算多行卡片高度，避免任何两个卡片发生重叠';
+    const task = makeMajor('tall', 3);
+    task.subtasks[0].title = longText;
+    task.subtasks[1].title = longText;
+
+    const laidOut = autoLayoutMajorTasks([task, makeMajor('next', 1)], {
+      subtaskCardWidth: 280,
+      measuredHeights: {
+        [task.subtasks[0].id]: 132,
+        [task.subtasks[1].id]: 128
+      }
+    });
+
+    // Subtask 1 must start cleanly below subtask 0's measured 132px height + gap
+    expect(laidOut[0].subtasks[1].position.y).toBeGreaterThanOrEqual(
+      laidOut[0].subtasks[0].position.y + 132 + LAYOUT_CONSTANTS.SUBTASK_VERTICAL_GAP
+    );
+    expect(laidOut[0].subtasks[2].position.y).toBeGreaterThanOrEqual(
+      laidOut[0].subtasks[1].position.y + 128 + LAYOUT_CONSTANTS.SUBTASK_VERTICAL_GAP
+    );
+
+    // Next major task branch must sit cleanly below the entire tall branch
+    const tallBottom = laidOut[0].subtasks[2].position.y + LAYOUT_CONSTANTS.SUBTASK_NODE_HEIGHT;
+    expect(laidOut[1].position.y).toBeGreaterThanOrEqual(
+      tallBottom + LAYOUT_CONSTANTS.BRANCH_VERTICAL_GAP
+    );
+  });
 });

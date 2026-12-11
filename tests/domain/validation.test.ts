@@ -30,6 +30,16 @@ describe('workspace and backup validation', () => {
     if (restored.ok) {
       expect(restored.data.theme).toBe('light');
       expect(restored.data.boards).toEqual(starter.boards);
+      expect(restored.data.ideas).toEqual(starter.ideas);
+    }
+
+    // Legacy workspace/backup JSON without `ideas` field remains valid and defaults to []
+    const legacyWorkspace = { ...starter } as Record<string, unknown>;
+    delete legacyWorkspace.ideas;
+    const legacyValidated = validateWorkspaceData(legacyWorkspace);
+    expect(legacyValidated.ok).toBe(true);
+    if (legacyValidated.ok) {
+      expect(legacyValidated.data.ideas).toEqual([]);
     }
   });
 

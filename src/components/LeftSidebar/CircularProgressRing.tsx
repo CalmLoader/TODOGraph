@@ -3,6 +3,7 @@ import { useAppStore } from '../../store/useAppStore';
 
 interface CircularProgressRingProps {
   progress: BoardProgress;
+  compact?: boolean;
 }
 
 const CX = 100;
@@ -35,7 +36,7 @@ function describeArc(
   return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 ${largeArcFlag} 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
 }
 
-export function CircularProgressRing({ progress }: CircularProgressRingProps) {
+export function CircularProgressRing({ progress, compact = false }: CircularProgressRingProps) {
   const hoveredMajorTaskId = useAppStore((s) => s.hoveredMajorTaskId);
   const setHoveredMajorTaskId = useAppStore((s) => s.setHoveredMajorTaskId);
   const requestFocusMajorTask = useAppStore((s) => s.requestFocusMajorTask);
@@ -47,7 +48,10 @@ export function CircularProgressRing({ progress }: CircularProgressRingProps) {
   const gapDeg = progress.segments.length > 1 ? 3.2 : 0;
 
   return (
-    <section className="ring-section" aria-label="总完成进度">
+    <section
+      className={`ring-section${compact ? ' compact' : ''}`}
+      aria-label="总完成进度"
+    >
       <div className="ring-wrapper">
         <svg className="ring-svg" viewBox="0 0 200 200">
           {/* Base background track */}

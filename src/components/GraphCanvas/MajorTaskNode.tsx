@@ -14,6 +14,7 @@ import {
 import { computeMajorTaskProgress } from '../../domain/progress';
 import type { MajorTask } from '../../domain/types';
 import { useAppStore } from '../../store/useAppStore';
+import { AutoResizeTextarea } from '../Common/AutoResizeTextarea';
 
 export type MajorNodeData = {
   majorTask: MajorTask;
@@ -93,14 +94,17 @@ export function MajorTaskNode({ data }: NodeProps<MajorFlowNode>) {
 
         <div className="major-title-wrap">
           {editing ? (
-            <input
-              className="node-inline-input nodrag"
+            <AutoResizeTextarea
+              className="node-inline-textarea nodrag"
               autoFocus
               value={draftTitle}
               onChange={(e) => setDraftTitle(e.target.value)}
               onBlur={commitRename}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') commitRename();
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  commitRename();
+                }
                 if (e.key === 'Escape') {
                   setDraftTitle(majorTask.title);
                   setEditing(false);

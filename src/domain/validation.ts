@@ -1,8 +1,11 @@
 import { autoLayoutMajorTasks } from './layout';
 import {
+  clampSubtaskCardWidth,
+  DEFAULT_SUBTASK_CARD_WIDTH,
   MAJOR_TASK_PALETTE,
   type AiSettings,
   type Board,
+  type IdeaItem,
   type MajorTask,
   type Point,
   type Subtask,
@@ -91,6 +94,25 @@ function validateBoard(raw: unknown): Board | null {
   };
 }
 
+function validateIdeas(raw: unknown): IdeaItem[] | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const ideas: IdeaItem[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) return null;
+    if (typeof item.id !== 'string' || item.id.trim().length === 0) return null;
+    if (typeof item.content !== 'string' || item.content.trim().length === 0) return null;
+    if (typeof item.createdAt !== 'string' || typeof item.updatedAt !== 'string') return null;
+    ideas.push({
+      id: item.id,
+      content: item.content,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt
+    });
+  }
+  return ideas;
+}
+
 export function validateWorkspaceData(
   raw: unknown
 ): { ok: true; data: WorkspaceData } | { ok: false; error: string } {
@@ -116,10 +138,20 @@ export function validateWorkspaceData(
     boards.push(board);
   }
 
+  const ideas = validateIdeas(raw.ideas);
+  if (!ideas) {
+    return { ok: false, error: 'Workspace contains invalid idea pool entries.' };
+  }
+
   const activeBoardId =
     typeof raw.activeBoardId === 'string' && boards.some((b) => b.id === raw.activeBoardId)
       ? raw.activeBoardId
       : boards[0].id;
+
+  const subtaskCardWidth =
+    typeof raw.subtaskCardWidth === 'number'
+      ? clampSubtaskCardWidth(raw.subtaskCardWidth)
+      : DEFAULT_SUBTASK_CARD_WIDTH;
 
   return {
     ok: true,
@@ -127,7 +159,9 @@ export function validateWorkspaceData(
       schemaVersion: 1,
       activeBoardId,
       theme: raw.theme,
-      boards
+      subtaskCardWidth,
+      boards,
+      ideas
     }
   };
 }
@@ -159,6 +193,12 @@ export function createWorkspaceBackup(
           position: { x: st.position.x, y: st.position.y }
         }))
       }))
+    })),
+    ideas: (workspace.ideas ?? []).map((idea) => ({
+      id: idea.id,
+      content: idea.content,
+      createdAt: idea.createdAt,
+      updatedAt: idea.updatedAt
     }))
   };
 }
@@ -186,6 +226,11 @@ export function validateAndConvertBackup(
     boards.push(board);
   }
 
+  const ideas = validateIdeas(raw.ideas);
+  if (!ideas) {
+    return { ok: false, error: '备份文件包含结构不完整的灵感池条目。' };
+  }
+
   const activeBoardId =
     typeof raw.activeBoardId === 'string' && boards.some((b) => b.id === raw.activeBoardId)
       ? raw.activeBoardId
@@ -194,13 +239,20 @@ export function validateAndConvertBackup(
   const theme: ThemeMode =
     raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : fallbackTheme;
 
+  const subtaskCardWidth =
+    typeof raw.subtaskCardWidth === 'number'
+      ? clampSubtaskCardWidth(raw.subtaskCardWidth)
+      : DEFAULT_SUBTASK_CARD_WIDTH;
+
   return {
     ok: true,
     data: {
       schemaVersion: 1,
       activeBoardId,
       theme,
-      boards
+      subtaskCardWidth,
+      boards,
+      ideas
     }
   };
 }
@@ -296,6 +348,7 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
     schemaVersion: 1,
     activeBoardId: 'starter-board',
     theme: 'dark',
+    subtaskCardWidth: DEFAULT_SUBTASK_CARD_WIDTH,
     boards: [
       {
         id: 'starter-board',
@@ -303,6 +356,14 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
         createdAt: now,
         updatedAt: now,
         majorTasks: starterTasks
+      }
+    ],
+    ideas: [
+      {
+        id: 'starter-idea-1',
+        content: '随时把闪现的想法记在灵感池里，整理好后再一键转为画布大任务或交给 AI 拆解。',
+        createdAt: now,
+        updatedAt: now
       }
     ]
   };
