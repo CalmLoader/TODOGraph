@@ -5,6 +5,7 @@ import { LeftSidebar } from './components/LeftSidebar/LeftSidebar';
 import { MiniPinnedView } from './components/MiniView/MiniPinnedView';
 import { AiPreviewModal } from './components/Modals/AiPreviewModal';
 import { AiSettingsModal } from './components/Modals/AiSettingsModal';
+import { ArchivedBoardsModal } from './components/Modals/ArchivedBoardsModal';
 import { ConfirmDeleteModal } from './components/Modals/ConfirmDeleteModal';
 import { NoticeBanner } from './components/Modals/NoticeBanner';
 import { DEFAULT_SUBTASK_CARD_WIDTH } from './domain/types';
@@ -20,17 +21,24 @@ export function App() {
   const hydrate = useAppStore((s) => s.hydrate);
   const flushSave = useAppStore((s) => s.flushSave);
   const syncPinMode = useAppStore((s) => s.syncPinMode);
+  const syncStorageConfig = useAppStore((s) => s.syncStorageConfig);
 
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
 
   useEffect(() => {
-    const unsubscribe = window.todographApi?.window?.onPinModeChanged((mode) => {
+    const unsubPin = window.todographApi?.window?.onPinModeChanged((mode) => {
       syncPinMode(mode);
     });
-    return () => unsubscribe?.();
-  }, [syncPinMode]);
+    const unsubBackup = window.todographApi?.storage?.onBackupCompleted((config) => {
+      syncStorageConfig(config);
+    });
+    return () => {
+      unsubPin?.();
+      unsubBackup?.();
+    };
+  }, [syncPinMode, syncStorageConfig]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -65,6 +73,7 @@ export function App() {
       )}
       <AiSettingsModal />
       <AiPreviewModal />
+      <ArchivedBoardsModal />
       <ConfirmDeleteModal />
       <NoticeBanner />
     </div>

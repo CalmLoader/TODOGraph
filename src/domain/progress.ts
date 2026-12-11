@@ -29,6 +29,7 @@ export interface BoardProgress {
   remaining: number;
   percentage: number;
   majorTaskCount: number;
+  completedMajorTaskCount: number;
   majorTasks: MajorTaskProgress[];
   segments: RingSegment[];
 }
@@ -71,6 +72,10 @@ export function computeBoardProgress(majorTasks: MajorTask[]): BoardProgress {
   const majorTaskProgress = majorTasks.map(computeMajorTaskProgress);
   const total = majorTaskProgress.reduce((sum, item) => sum + item.total, 0);
   const completed = majorTaskProgress.reduce((sum, item) => sum + item.completed, 0);
+  const completedMajorTaskCount = majorTaskProgress.reduce(
+    (count, item) => count + (item.isCompleted ? 1 : 0),
+    0
+  );
   const remaining = Math.max(0, total - completed);
   const percentage = total === 0 ? 0 : Math.round((completed / total) * 100);
 
@@ -106,6 +111,7 @@ export function computeBoardProgress(majorTasks: MajorTask[]): BoardProgress {
     remaining,
     percentage,
     majorTaskCount: majorTasks.length,
+    completedMajorTaskCount,
     majorTasks: majorTaskProgress,
     segments
   };

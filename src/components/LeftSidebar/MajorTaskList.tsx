@@ -186,7 +186,9 @@ export function MajorTaskList({ progress }: MajorTaskListProps) {
     <section className="major-list-section" aria-label="大任务列表">
       <div className="section-label">
         <span>大任务总览（可拖拽排序）</span>
-        <span>{progress.majorTaskCount} 项</span>
+        <span>
+          已完成 {progress.completedMajorTaskCount}/{progress.majorTaskCount}
+        </span>
       </div>
 
       {progress.majorTasks.length === 0 ? (

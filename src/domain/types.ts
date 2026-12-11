@@ -37,6 +37,8 @@ export interface Board {
   name: string;
   createdAt: string;
   updatedAt: string;
+  archived?: boolean;
+  archivedAt?: string | null;
   majorTasks: MajorTask[];
 }
 
@@ -44,10 +46,81 @@ export const DEFAULT_SUBTASK_CARD_WIDTH = 360;
 export const MIN_SUBTASK_CARD_WIDTH = 240;
 export const MAX_SUBTASK_CARD_WIDTH = 640;
 
+export const DEFAULT_BACKUP_INTERVAL_MINUTES = 60;
+export const MIN_BACKUP_INTERVAL_MINUTES = 1;
+export const MAX_BACKUP_INTERVAL_MINUTES = 10080;
+
+export const DEFAULT_MAX_BACKUPS = 20;
+export const MIN_MAX_BACKUPS = 3;
+export const MAX_MAX_BACKUPS = 100;
+
 export function clampSubtaskCardWidth(width: number): number {
   if (!Number.isFinite(width)) return DEFAULT_SUBTASK_CARD_WIDTH;
   return Math.max(MIN_SUBTASK_CARD_WIDTH, Math.min(MAX_SUBTASK_CARD_WIDTH, Math.round(width)));
 }
+
+export function clampBackupIntervalMinutes(minutes: number): number {
+  if (!Number.isFinite(minutes)) return DEFAULT_BACKUP_INTERVAL_MINUTES;
+  return Math.max(
+    MIN_BACKUP_INTERVAL_MINUTES,
+    Math.min(MAX_BACKUP_INTERVAL_MINUTES, Math.round(minutes))
+  );
+}
+
+export function clampMaxBackups(count: number): number {
+  if (!Number.isFinite(count)) return DEFAULT_MAX_BACKUPS;
+  return Math.max(MIN_MAX_BACKUPS, Math.min(MAX_MAX_BACKUPS, Math.round(count)));
+}
+
+export interface BackupSettings {
+  enabled: boolean;
+  intervalMinutes: number;
+  /** Empty string means default `<dataDir>/backups` */
+  backupDir: string;
+  maxBackups: number;
+  lastBackupAt: string | null;
+  lastBackupPath: string | null;
+}
+
+export interface StorageConfig {
+  dataDir: string;
+  defaultDataDir: string;
+  resolvedBackupDir: string;
+  backup: BackupSettings;
+}
+
+export interface UpdateStorageConfigRequest {
+  dataDir: string;
+  backup: {
+    enabled: boolean;
+    intervalMinutes: number;
+    backupDir: string;
+    maxBackups: number;
+  };
+}
+
+export type UpdateStorageConfigResult =
+  | {
+      ok: true;
+      config: StorageConfig;
+      migrated: 'unchanged' | 'migrated' | 'loaded_existing';
+      workspace?: WorkspaceData;
+      aiSettings?: AiSettings;
+    }
+  | { ok: false; error: string };
+
+export type RunBackupNowResult =
+  | {
+      ok: true;
+      filePath: string;
+      backedUpAt: string;
+      config: StorageConfig;
+    }
+  | { ok: false; error: string };
+
+export type PickDirectoryResult =
+  | { canceled: true }
+  | { canceled: false; path: string };
 
 export interface WorkspaceData {
   schemaVersion: 1;
@@ -135,6 +208,14 @@ export interface TodographApi {
     getPinMode: () => Promise<PinMode>;
     setPinMode: (mode: PinMode) => Promise<PinMode>;
     onPinModeChanged: (listener: (mode: PinMode) => void) => () => void;
+  };
+  storage: {
+    getConfig: () => Promise<StorageConfig>;
+    updateConfig: (request: UpdateStorageConfigRequest) => Promise<UpdateStorageConfigResult>;
+    pickDirectory: (defaultPath?: string) => Promise<PickDirectoryResult>;
+    openDirectory: (dirPath: string) => Promise<{ ok: true } | { ok: false; error: string }>;
+    runBackupNow: () => Promise<RunBackupNowResult>;
+    onBackupCompleted: (listener: (config: StorageConfig) => void) => () => void;
   };
 }
 

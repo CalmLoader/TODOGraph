@@ -1,6 +1,6 @@
 {
   "name": "todograph",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Visual two-level TODO graph desktop application with segmented circular progress dashboard and AI task assistant",
   "main": "./out/main/index.js",

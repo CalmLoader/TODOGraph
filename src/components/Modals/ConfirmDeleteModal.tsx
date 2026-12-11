@@ -29,7 +29,11 @@ export function ConfirmDeleteModal() {
       ? '确认删除大任务'
       : pendingDelete.kind === 'subtask'
         ? '确认删除小任务'
-        : '确认删除灵感';
+        : pendingDelete.kind === 'board'
+          ? pendingDelete.archived
+            ? '确认永久删除归档看板'
+            : '确认删除看板'
+          : '确认删除灵感';
 
   return (
     <div
@@ -37,6 +41,7 @@ export function ConfirmDeleteModal() {
       role="dialog"
       aria-modal="true"
       aria-label="确认删除任务"
+      style={{ zIndex: 55 }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) cancelPendingDelete();
       }}
@@ -68,6 +73,11 @@ export function ConfirmDeleteModal() {
                 确定要删除「{pendingDelete.parentTitle}」下的小任务{' '}
                 <strong>「{pendingDelete.title}」</strong> 吗？
               </>
+            ) : pendingDelete.kind === 'board' ? (
+              <>
+                确定要永久删除{pendingDelete.archived ? '归档' : ''}看板{' '}
+                <strong>「{pendingDelete.name}」</strong> 吗？
+              </>
             ) : (
               <>
                 确定要删除灵感记录 <strong>「{pendingDelete.preview}」</strong> 吗？
@@ -79,14 +89,17 @@ export function ConfirmDeleteModal() {
             className="form-hint"
             style={{
               color:
-                pendingDelete.kind === 'major' && pendingDelete.subtaskCount > 0
+                (pendingDelete.kind === 'major' && pendingDelete.subtaskCount > 0) ||
+                (pendingDelete.kind === 'board' && pendingDelete.majorTaskCount > 0)
                   ? 'var(--danger)'
                   : undefined
             }}
           >
             {pendingDelete.kind === 'major' && pendingDelete.subtaskCount > 0
               ? `此操作将一并删除该大任务下的 ${pendingDelete.subtaskCount} 个小任务，删除后无法撤销。`
-              : '删除后无法撤销。'}
+              : pendingDelete.kind === 'board' && pendingDelete.majorTaskCount > 0
+                ? `该看板包含 ${pendingDelete.majorTaskCount} 个大任务，永久删除后无法撤销；若只想暂时收纳可使用「归档」。`
+                : '删除后无法撤销。'}
           </div>
         </div>
 

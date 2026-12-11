@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TodographApi } from '../../src/domain/types';
 import { createStarterWorkspace } from '../../src/domain/validation';
-import { createAppStore, getActiveBoard } from '../../src/store/useAppStore';
+import {
+  createAppStore,
+  getActiveBoard,
+  getActiveBoards,
+  getArchivedBoards
+} from '../../src/store/useAppStore';
 
 function createMockApi(): {
   api: TodographApi;
@@ -39,6 +44,56 @@ function createMockApi(): {
       getPinMode: vi.fn().mockResolvedValue('off'),
       setPinMode: vi.fn().mockImplementation(async (mode) => mode),
       onPinModeChanged: vi.fn().mockReturnValue(() => {})
+    },
+    storage: {
+      getConfig: vi.fn().mockResolvedValue({
+        dataDir: 'C:\\mock\\data',
+        defaultDataDir: 'C:\\mock\\data',
+        resolvedBackupDir: 'C:\\mock\\data\\backups',
+        backup: {
+          enabled: false,
+          intervalMinutes: 60,
+          backupDir: '',
+          maxBackups: 20,
+          lastBackupAt: null,
+          lastBackupPath: null
+        }
+      }),
+      updateConfig: vi.fn().mockImplementation(async (req) => ({
+        ok: true,
+        migrated: 'migrated',
+        config: {
+          dataDir: req.dataDir || 'C:\\mock\\data',
+          defaultDataDir: 'C:\\mock\\data',
+          resolvedBackupDir: req.backup.backupDir || `${req.dataDir || 'C:\\mock\\data'}\\backups`,
+          backup: {
+            ...req.backup,
+            lastBackupAt: null,
+            lastBackupPath: null
+          }
+        }
+      })),
+      pickDirectory: vi.fn().mockResolvedValue({ canceled: true }),
+      openDirectory: vi.fn().mockResolvedValue({ ok: true }),
+      runBackupNow: vi.fn().mockResolvedValue({
+        ok: true,
+        filePath: 'C:\\mock\\data\\backups\\todograph-auto-20261211-120000.json',
+        backedUpAt: '2026-12-11T12:00:00.000Z',
+        config: {
+          dataDir: 'C:\\mock\\data',
+          defaultDataDir: 'C:\\mock\\data',
+          resolvedBackupDir: 'C:\\mock\\data\\backups',
+          backup: {
+            enabled: true,
+            intervalMinutes: 30,
+            backupDir: '',
+            maxBackups: 20,
+            lastBackupAt: '2026-12-11T12:00:00.000Z',
+            lastBackupPath: 'C:\\mock\\data\\backups\\todograph-auto-20261211-120000.json'
+          }
+        }
+      }),
+      onBackupCompleted: vi.fn().mockReturnValue(() => {})
     }
   };
 
@@ -285,5 +340,63 @@ describe('useAppStore', () => {
     expect(store.getState().workspace.subtaskCardWidth).toBe(480);
     store.getState().setSubtaskCardWidth(9999);
     expect(store.getState().workspace.subtaskCardWidth).toBe(640);
+
+    // Update storage path and run immediate backup
+    const saveRes = await store.getState().saveStorageConfig({
+      dataDir: 'D:\\CustomTodoData',
+      backup: { enabled: true, intervalMinutes: 30, backupDir: '', maxBackups: 15 }
+    });
+    expect(saveRes).toEqual({ ok: true, migrated: 'migrated' });
+    expect(store.getState().storageConfig?.dataDir).toBe('D:\\CustomTodoData');
+    expect(store.getState().storageConfig?.backup.intervalMinutes).toBe(30);
+
+    const backedUp = await store.getState().runBackupNow();
+    expect(backedUp).toBe(true);
+    expect(store.getState().storageConfig?.backup.lastBackupAt).toBe('2026-12-11T12:00:00.000Z');
+  });
+
+  it('supports archiving boards (auto-creating a blank board if archiving the last active board), restoring, and deleting archived boards with confirmation', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const starterId = getActiveBoard(store.getState().workspace).id;
+
+    // Archiving the only active board automatically creates a fresh active replacement board
+    store.getState().archiveBoard(starterId);
+    expect(getArchivedBoards(store.getState().workspace).map((b) => b.id)).toEqual([starterId]);
+    expect(getActiveBoards(store.getState().workspace)).toHaveLength(1);
+    const replacementId = getActiveBoard(store.getState().workspace).id;
+    expect(replacementId).not.toBe(starterId);
+
+    // Cannot delete the sole remaining active board
+    store.getState().deleteBoard(replacementId);
+    expect(getActiveBoards(store.getState().workspace)).toHaveLength(1);
+
+    // Restore archived starter board and switch to it
+    store.getState().unarchiveBoard(starterId, true);
+    expect(getArchivedBoards(store.getState().workspace)).toHaveLength(0);
+    expect(getActiveBoards(store.getState().workspace)).toHaveLength(2);
+    expect(getActiveBoard(store.getState().workspace).id).toBe(starterId);
+
+    // Archive starter again while replacement exists -> switches to replacement without creating another board
+    store.getState().archiveBoard(starterId);
+    expect(getActiveBoards(store.getState().workspace)).toHaveLength(1);
+    expect(getActiveBoard(store.getState().workspace).id).toBe(replacementId);
+    expect(getArchivedBoards(store.getState().workspace)).toHaveLength(1);
+
+    // Delete archived board via confirmation modal flow
+    store.getState().requestDeleteBoard(starterId);
+    expect(store.getState().pendingDelete).toMatchObject({
+      kind: 'board',
+      boardId: starterId,
+      archived: true
+    });
+    store.getState().cancelPendingDelete();
+    expect(getArchivedBoards(store.getState().workspace)).toHaveLength(1);
+
+    store.getState().requestDeleteBoard(starterId);
+    store.getState().confirmPendingDelete();
+    expect(getArchivedBoards(store.getState().workspace)).toHaveLength(0);
   });
 });

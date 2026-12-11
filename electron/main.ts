@@ -6,9 +6,11 @@ import {
   Menu,
   nativeImage,
   screen,
+  shell,
   Tray,
   type Rectangle
 } from 'electron';
+import { promises as fs } from 'fs';
 import { join } from 'path';
 import { computeBoardProgress } from '../src/domain/progress';
 import type {
@@ -17,12 +19,16 @@ import type {
   ExportBackupResult,
   GenerateTasksRequest,
   ImportBackupResult,
+  PickDirectoryResult,
   PinMode,
+  RunBackupNowResult,
   ThemeMode,
+  UpdateStorageConfigRequest,
+  UpdateStorageConfigResult,
   WorkspaceData
 } from '../src/domain/types';
 import { AiService } from './aiService';
-import { LocalStorageService } from './storage';
+import { StorageManager } from './storageManager';
 import { createTrayIconPng } from './trayIcon';
 
 const NORMAL_MIN_SIZE = { width: 980, height: 640 };
@@ -36,7 +42,9 @@ let isCloseDialogOpen = false;
 let pinMode: PinMode = 'off';
 let normalBounds: Rectangle | null = null;
 let miniBounds: Rectangle | null = null;
-let storageService: LocalStorageService;
+let storageManager: StorageManager;
+let backupTimer: ReturnType<typeof setInterval> | null = null;
+let startupBackupTimer: ReturnType<typeof setTimeout> | null = null;
 const aiService = new AiService();
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -46,6 +54,46 @@ if (!gotSingleInstanceLock) {
 
 function getAppIcon() {
   return nativeImage.createFromBuffer(createTrayIconPng(64));
+}
+
+function clearBackupTimers(): void {
+  if (backupTimer) {
+    clearInterval(backupTimer);
+    backupTimer = null;
+  }
+  if (startupBackupTimer) {
+    clearTimeout(startupBackupTimer);
+    startupBackupTimer = null;
+  }
+}
+
+async function runScheduledBackup(): Promise<void> {
+  if (!storageManager) return;
+  const result = await storageManager.runAutoBackup();
+  if (result.ok && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('storage:backupCompleted', result.config);
+  }
+}
+
+function rescheduleBackupTimer(checkImmediateDue = false): void {
+  clearBackupTimers();
+  if (!storageManager) return;
+
+  const config = storageManager.getConfig();
+  if (!config.backup.enabled) return;
+
+  const intervalMs = Math.max(60_000, config.backup.intervalMinutes * 60_000);
+
+  if (checkImmediateDue && storageManager.isBackupDue()) {
+    startupBackupTimer = setTimeout(() => {
+      startupBackupTimer = null;
+      void runScheduledBackup();
+    }, 3000);
+  }
+
+  backupTimer = setInterval(() => {
+    void runScheduledBackup();
+  }, intervalMs);
 }
 
 function updateTrayTooltip(workspace: WorkspaceData): void {
@@ -217,14 +265,14 @@ function createTray(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('workspace:load', async () => {
-    const result = await storageService.loadWorkspace();
+    const result = await storageManager.getService().loadWorkspace();
     updateTrayTooltip(result.workspace);
     return result;
   });
 
   ipcMain.handle('workspace:save', async (_event, data: WorkspaceData) => {
     try {
-      await storageService.saveWorkspace(data);
+      await storageManager.getService().saveWorkspace(data);
       updateTrayTooltip(data);
       return { ok: true as const };
     } catch (error) {
@@ -257,7 +305,7 @@ function registerIpcHandlers(): void {
       }
 
       try {
-        await storageService.exportBackupToFile(result.filePath, data);
+        await storageManager.getService().exportBackupToFile(result.filePath, data);
         return { canceled: false, ok: true, filePath: result.filePath };
       } catch (error) {
         return {
@@ -293,13 +341,15 @@ function registerIpcHandlers(): void {
       let resolvedTheme: ThemeMode = fallbackTheme ?? 'dark';
       if (!fallbackTheme) {
         try {
-          const current = await storageService.loadWorkspace();
+          const current = await storageManager.getService().loadWorkspace();
           resolvedTheme = current.workspace.theme;
         } catch {
           resolvedTheme = 'dark';
         }
       }
-      const imported = await storageService.importBackupFromFile(filePath, resolvedTheme);
+      const imported = await storageManager
+        .getService()
+        .importBackupFromFile(filePath, resolvedTheme);
 
       if (!imported.ok) {
         return { canceled: false, ok: false, error: imported.error };
@@ -317,12 +367,12 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('ai:getSettings', async () => {
-    return storageService.loadAiSettings();
+    return storageManager.getService().loadAiSettings();
   });
 
   ipcMain.handle('ai:saveSettings', async (_event, settings: AiSettings) => {
     try {
-      await storageService.saveAiSettings(settings);
+      await storageManager.getService().saveAiSettings(settings);
       return { ok: true as const };
     } catch (error) {
       return {
@@ -333,12 +383,12 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('ai:generateTasks', async (_event, request: GenerateTasksRequest) => {
-    const settings = await storageService.loadAiSettings();
+    const settings = await storageManager.getService().loadAiSettings();
     return aiService.generateTasks(settings, request);
   });
 
   ipcMain.handle('ai:breakdownMajorTask', async (_event, request: BreakdownMajorTaskRequest) => {
-    const settings = await storageService.loadAiSettings();
+    const settings = await storageManager.getService().loadAiSettings();
     return aiService.breakdownMajorTask(settings, request);
   });
 
@@ -348,6 +398,72 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('window:setPinMode', async (_event, mode: PinMode) => {
     return applyPinMode(mode);
+  });
+
+  ipcMain.handle('storage:getConfig', async () => {
+    return storageManager.getConfig();
+  });
+
+  ipcMain.handle(
+    'storage:updateConfig',
+    async (_event, request: UpdateStorageConfigRequest): Promise<UpdateStorageConfigResult> => {
+      const result = await storageManager.updateConfig(request);
+      if (result.ok) {
+        if (result.workspace) {
+          updateTrayTooltip(result.workspace);
+        }
+        rescheduleBackupTimer(false);
+      }
+      return result;
+    }
+  );
+
+  ipcMain.handle(
+    'storage:pickDirectory',
+    async (_event, defaultPath?: string): Promise<PickDirectoryResult> => {
+      const targetWindow = mainWindow ?? BrowserWindow.getFocusedWindow() ?? undefined;
+      const options: Electron.OpenDialogOptions = {
+        title: '选择文件夹',
+        defaultPath: defaultPath || storageManager.getActiveDataDir(),
+        properties: ['openDirectory', 'createDirectory']
+      };
+      const result = targetWindow
+        ? await dialog.showOpenDialog(targetWindow, options)
+        : await dialog.showOpenDialog(options);
+
+      if (result.canceled || result.filePaths.length === 0) {
+        return { canceled: true };
+      }
+      return { canceled: false, path: result.filePaths[0] };
+    }
+  );
+
+  ipcMain.handle(
+    'storage:openDirectory',
+    async (_event, dirPath: string): Promise<{ ok: true } | { ok: false; error: string }> => {
+      const target = dirPath.trim() || storageManager.getActiveDataDir();
+      try {
+        await fs.mkdir(target, { recursive: true });
+        const errMsg = await shell.openPath(target);
+        if (errMsg) {
+          return { ok: false, error: errMsg };
+        }
+        return { ok: true };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error)
+        };
+      }
+    }
+  );
+
+  ipcMain.handle('storage:runBackupNow', async (): Promise<RunBackupNowResult> => {
+    const result = await storageManager.runAutoBackup();
+    if (result.ok && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('storage:backupCompleted', result.config);
+    }
+    return result;
   });
 }
 
@@ -424,13 +540,15 @@ if (gotSingleInstanceLock) {
     showFromTray();
   });
 
-  app.whenReady().then(() => {
-    const dataDir = process.env.TODOGRAPH_USER_DATA_DIR || app.getPath('userData');
-    storageService = new LocalStorageService(dataDir);
+  app.whenReady().then(async () => {
+    const configRoot = process.env.TODOGRAPH_USER_DATA_DIR || app.getPath('userData');
+    storageManager = new StorageManager(configRoot);
+    await storageManager.init();
     Menu.setApplicationMenu(null);
     registerIpcHandlers();
     createTray();
     createWindow();
+    rescheduleBackupTimer(true);
 
     app.on('activate', () => {
       showFromTray();
@@ -439,6 +557,7 @@ if (gotSingleInstanceLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    clearBackupTimers();
     if (tray && !tray.isDestroyed()) {
       tray.destroy();
       tray = null;

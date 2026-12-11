@@ -15,8 +15,10 @@ import {
   type MajorTask,
   type PinMode,
   type Point,
+  type StorageConfig,
   type ThemeMode,
   type TodographApi,
+  type UpdateStorageConfigRequest,
   type WorkspaceData
 } from '../domain/types';
 import { createStarterWorkspace } from '../domain/validation';
@@ -71,18 +73,30 @@ export type PendingDeleteState =
       kind: 'idea';
       ideaId: string;
       preview: string;
+    }
+  | {
+      kind: 'board';
+      boardId: string;
+      name: string;
+      majorTaskCount: number;
+      archived: boolean;
     };
+
+export type SettingsTab = 'display' | 'storage' | 'ai';
 
 export interface AppStoreState {
   workspace: WorkspaceData;
   hydrated: boolean;
   aiSettings: AiSettings;
+  storageConfig: StorageConfig | null;
+  settingsTab: SettingsTab;
   pinMode: PinMode;
   isIdeaPoolOpen: boolean;
   hoveredMajorTaskId: string | null;
   focusRequest: { majorTaskId: string; seq: number } | null;
   fitViewSeq: number;
   isAiSettingsOpen: boolean;
+  isArchivedBoardsOpen: boolean;
   aiLoading: boolean;
   aiLoadingMajorTaskId: string | null;
   aiPreview: AiPreviewState | null;
@@ -96,6 +110,11 @@ export interface AppStoreState {
   switchBoard: (boardId: string) => void;
   renameBoard: (boardId: string, name: string) => void;
   deleteBoard: (boardId: string) => void;
+  requestDeleteBoard: (boardId: string) => void;
+  archiveBoard: (boardId: string) => void;
+  unarchiveBoard: (boardId: string, switchTo?: boolean) => void;
+  openArchivedBoards: () => void;
+  closeArchivedBoards: () => void;
 
   addMajorTask: (title: string, customPosition?: Point) => string | null;
   renameMajorTask: (majorTaskId: string, title: string) => void;
@@ -145,9 +164,15 @@ export interface AppStoreState {
   requestDeleteIdea: (ideaId: string) => void;
   promoteIdeaToMajorTask: (ideaId: string) => void;
 
-  openAiSettings: () => void;
+  openAiSettings: (tab?: SettingsTab) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
   closeAiSettings: () => void;
   saveAiSettings: (settings: AiSettings) => Promise<boolean>;
+  syncStorageConfig: (config: StorageConfig) => void;
+  saveStorageConfig: (
+    request: UpdateStorageConfigRequest
+  ) => Promise<{ ok: true; migrated: 'unchanged' | 'migrated' | 'loaded_existing' } | { ok: false; error: string }>;
+  runBackupNow: () => Promise<boolean>;
   requestAiGenerateTasks: (prompt: string) => Promise<void>;
   requestAiBreakdown: (majorTaskId: string) => Promise<void>;
   togglePreviewMajorTask: (previewMajorId: string) => void;
@@ -171,10 +196,20 @@ function generateId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${rand}`;
 }
 
+export function getActiveBoards(workspace: WorkspaceData): Board[] {
+  const active = workspace.boards.filter((b) => !b.archived);
+  return active.length > 0 ? active : workspace.boards.slice(0, 1);
+}
+
+export function getArchivedBoards(workspace: WorkspaceData): Board[] {
+  return workspace.boards
+    .filter((b) => Boolean(b.archived))
+    .sort((a, b) => (b.archivedAt ?? b.updatedAt).localeCompare(a.archivedAt ?? a.updatedAt));
+}
+
 export function getActiveBoard(workspace: WorkspaceData): Board {
-  return (
-    workspace.boards.find((b) => b.id === workspace.activeBoardId) ?? workspace.boards[0]
-  );
+  const activeBoards = getActiveBoards(workspace);
+  return activeBoards.find((b) => b.id === workspace.activeBoardId) ?? activeBoards[0];
 }
 
 export function createAppStore(
@@ -242,12 +277,15 @@ export function createAppStore(
       workspace: createStarterWorkspace(),
       hydrated: false,
       aiSettings: { baseUrl: '', apiKey: '', model: '' },
+      storageConfig: null,
+      settingsTab: 'storage',
       pinMode: 'off',
       isIdeaPoolOpen: false,
       hoveredMajorTaskId: null,
       focusRequest: null,
       fitViewSeq: 0,
       isAiSettingsOpen: false,
+      isArchivedBoardsOpen: false,
       aiLoading: false,
       aiLoadingMajorTaskId: null,
       aiPreview: null,
@@ -261,16 +299,18 @@ export function createAppStore(
           return;
         }
         try {
-          const [loadResult, aiSettings, pinMode] = await Promise.all([
+          const [loadResult, aiSettings, pinMode, storageConfig] = await Promise.all([
             api.workspace.load(),
             api.ai.getSettings(),
-            api.window?.getPinMode ? api.window.getPinMode() : Promise.resolve('off' as PinMode)
+            api.window?.getPinMode ? api.window.getPinMode() : Promise.resolve('off' as PinMode),
+            api.storage?.getConfig ? api.storage.getConfig() : Promise.resolve(null)
           ]);
 
           set({
             workspace: loadResult.workspace,
             aiSettings,
             pinMode,
+            storageConfig,
             hydrated: true,
             fitViewSeq: get().fitViewSeq + 1
           });
@@ -311,6 +351,8 @@ export function createAppStore(
           name: cleaned,
           createdAt: now,
           updatedAt: now,
+          archived: false,
+          archivedAt: null,
           majorTasks: []
         };
         mutateWorkspace(
@@ -324,8 +366,8 @@ export function createAppStore(
       },
 
       switchBoard: (boardId: string) => {
-        const exists = get().workspace.boards.some((b) => b.id === boardId);
-        if (!exists || get().workspace.activeBoardId === boardId) return;
+        const target = get().workspace.boards.find((b) => b.id === boardId && !b.archived);
+        if (!target || get().workspace.activeBoardId === boardId) return;
         mutateWorkspace(
           (ws) => ({
             ...ws,
@@ -349,20 +391,128 @@ export function createAppStore(
 
       deleteBoard: (boardId: string) => {
         const current = get().workspace;
-        if (current.boards.length <= 1) return;
+        const target = current.boards.find((b) => b.id === boardId);
+        if (!target) return;
+
+        // Prevent deleting the last remaining active board; archived boards can always be deleted
+        const activeBoards = current.boards.filter((b) => !b.archived);
+        if (!target.archived && activeBoards.length <= 1) return;
+
         const remaining = current.boards.filter((b) => b.id !== boardId);
-        if (remaining.length === 0) return;
+        const remainingActive = remaining.filter((b) => !b.archived);
+        if (remainingActive.length === 0) return;
+
         const nextActiveId =
-          current.activeBoardId === boardId ? remaining[0].id : current.activeBoardId;
+          current.activeBoardId === boardId ? remainingActive[0].id : current.activeBoardId;
         mutateWorkspace(
           (ws) => ({
             ...ws,
             activeBoardId: nextActiveId,
             boards: remaining
           }),
-          { hoveredMajorTaskId: null, fitViewSeq: get().fitViewSeq + 1 }
+          current.activeBoardId === boardId
+            ? { hoveredMajorTaskId: null, fitViewSeq: get().fitViewSeq + 1 }
+            : undefined
         );
       },
+
+      requestDeleteBoard: (boardId: string) => {
+        const current = get().workspace;
+        const target = current.boards.find((b) => b.id === boardId);
+        if (!target) return;
+        const activeBoards = current.boards.filter((b) => !b.archived);
+        if (!target.archived && activeBoards.length <= 1) return;
+        set({
+          pendingDelete: {
+            kind: 'board',
+            boardId: target.id,
+            name: target.name,
+            majorTaskCount: target.majorTasks.length,
+            archived: Boolean(target.archived)
+          }
+        });
+      },
+
+      archiveBoard: (boardId: string) => {
+        const current = get().workspace;
+        const target = current.boards.find((b) => b.id === boardId && !b.archived);
+        if (!target) return;
+
+        const now = new Date().toISOString();
+        const otherActive = current.boards.filter((b) => b.id !== boardId && !b.archived);
+        let createdReplacement: Board | null = null;
+
+        if (otherActive.length === 0) {
+          createdReplacement = {
+            id: generateId('board'),
+            name: '新看板',
+            createdAt: now,
+            updatedAt: now,
+            archived: false,
+            archivedAt: null,
+            majorTasks: []
+          };
+        }
+
+        const nextActiveId =
+          current.activeBoardId === boardId
+            ? (otherActive[0]?.id ?? createdReplacement!.id)
+            : current.activeBoardId;
+
+        mutateWorkspace(
+          (ws) => {
+            const updatedBoards = ws.boards.map((b) =>
+              b.id === boardId
+                ? { ...b, archived: true, archivedAt: now, updatedAt: now }
+                : b
+            );
+            return {
+              ...ws,
+              activeBoardId: nextActiveId,
+              boards: createdReplacement ? [...updatedBoards, createdReplacement] : updatedBoards
+            };
+          },
+          { hoveredMajorTaskId: null, fitViewSeq: get().fitViewSeq + 1 }
+        );
+
+        get().showNotice(
+          'success',
+          createdReplacement
+            ? `已归档看板「${target.name}」，并自动新建空白看板。`
+            : `已归档看板「${target.name}」，可随时在「已归档看板」中查看或恢复。`
+        );
+      },
+
+      unarchiveBoard: (boardId: string, switchTo = true) => {
+        const current = get().workspace;
+        const target = current.boards.find((b) => b.id === boardId && b.archived);
+        if (!target) return;
+
+        const now = new Date().toISOString();
+        mutateWorkspace(
+          (ws) => ({
+            ...ws,
+            activeBoardId: switchTo ? boardId : ws.activeBoardId,
+            boards: ws.boards.map((b) =>
+              b.id === boardId
+                ? { ...b, archived: false, archivedAt: null, updatedAt: now }
+                : b
+            )
+          }),
+          switchTo
+            ? {
+                isArchivedBoardsOpen: false,
+                hoveredMajorTaskId: null,
+                fitViewSeq: get().fitViewSeq + 1
+              }
+            : undefined
+        );
+
+        get().showNotice('success', `已恢复看板「${target.name}」。`);
+      },
+
+      openArchivedBoards: () => set({ isArchivedBoardsOpen: true }),
+      closeArchivedBoards: () => set({ isArchivedBoardsOpen: false }),
 
       addMajorTask: (title: string, customPosition?: Point) => {
         const cleaned = title.trim();
@@ -645,6 +795,8 @@ export function createAppStore(
           get().deleteMajorTask(pending.majorTaskId);
         } else if (pending.kind === 'subtask') {
           get().deleteSubtask(pending.majorTaskId, pending.subtaskId);
+        } else if (pending.kind === 'board') {
+          get().deleteBoard(pending.boardId);
         } else {
           get().deleteIdea(pending.ideaId);
         }
@@ -814,8 +966,62 @@ export function createAppStore(
         }
       },
 
-      openAiSettings: () => set({ isAiSettingsOpen: true }),
+      openAiSettings: (tab?: SettingsTab) =>
+        set({
+          isAiSettingsOpen: true,
+          settingsTab: tab ?? get().settingsTab
+        }),
+      setSettingsTab: (tab: SettingsTab) => set({ settingsTab: tab }),
       closeAiSettings: () => set({ isAiSettingsOpen: false }),
+
+      syncStorageConfig: (config: StorageConfig) => set({ storageConfig: config }),
+
+      saveStorageConfig: async (request: UpdateStorageConfigRequest) => {
+        const api = getApi();
+        if (!api?.storage?.updateConfig) {
+          return { ok: false as const, error: '当前运行环境不支持本地存储路径配置。' };
+        }
+        await get().flushSave();
+        const res = await api.storage.updateConfig(request);
+        if (!res.ok) {
+          return { ok: false as const, error: res.error };
+        }
+
+        const nextState: Partial<AppStoreState> = {
+          storageConfig: res.config
+        };
+
+        if (res.migrated === 'loaded_existing' && res.workspace) {
+          nextState.workspace = res.workspace;
+          nextState.hoveredMajorTaskId = null;
+          nextState.focusRequest = null;
+          nextState.pendingDelete = null;
+          nextState.fitViewSeq = get().fitViewSeq + 1;
+        }
+        if (res.aiSettings) {
+          nextState.aiSettings = res.aiSettings;
+        }
+
+        set(nextState);
+        return { ok: true as const, migrated: res.migrated };
+      },
+
+      runBackupNow: async () => {
+        const api = getApi();
+        if (!api?.storage?.runBackupNow) {
+          get().showNotice('error', '当前运行环境不支持自动备份。');
+          return false;
+        }
+        await get().flushSave();
+        const res = await api.storage.runBackupNow();
+        if (!res.ok) {
+          get().showNotice('error', res.error);
+          return false;
+        }
+        set({ storageConfig: res.config });
+        get().showNotice('success', `已完成备份：${res.filePath}`);
+        return true;
+      },
 
       saveAiSettings: async (settings: AiSettings) => {
         const normalized: AiSettings = {
@@ -841,7 +1047,7 @@ export function createAppStore(
         if (!cleaned) return;
         const settings = get().aiSettings;
         if (!settings.baseUrl.trim() || !settings.model.trim()) {
-          set({ isAiSettingsOpen: true });
+          set({ isAiSettingsOpen: true, settingsTab: 'ai' });
           get().showNotice('info', '请先配置 AI 接口 Base URL 和模型名称。');
           return;
         }
@@ -863,7 +1069,7 @@ export function createAppStore(
 
           if (!res.ok) {
             if (res.code === 'missing_config') {
-              set({ isAiSettingsOpen: true });
+              set({ isAiSettingsOpen: true, settingsTab: 'ai' });
             }
             get().showNotice('error', res.message);
             return;
@@ -898,7 +1104,7 @@ export function createAppStore(
       requestAiBreakdown: async (majorTaskId: string) => {
         const settings = get().aiSettings;
         if (!settings.baseUrl.trim() || !settings.model.trim()) {
-          set({ isAiSettingsOpen: true });
+          set({ isAiSettingsOpen: true, settingsTab: 'ai' });
           get().showNotice('info', '请先配置 AI 接口 Base URL 和模型名称。');
           return;
         }
@@ -922,7 +1128,7 @@ export function createAppStore(
 
           if (!res.ok) {
             if (res.code === 'missing_config') {
-              set({ isAiSettingsOpen: true });
+              set({ isAiSettingsOpen: true, settingsTab: 'ai' });
             }
             get().showNotice('error', res.message);
             return;

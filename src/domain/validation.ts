@@ -85,11 +85,19 @@ function validateBoard(raw: unknown): Board | null {
     majorTasks.push(validated);
   }
 
+  const archived = typeof raw.archived === 'boolean' ? raw.archived : false;
+  const archivedAt =
+    archived && typeof raw.archivedAt === 'string' && raw.archivedAt.trim().length > 0
+      ? raw.archivedAt
+      : null;
+
   return {
     id: raw.id,
     name: raw.name,
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
+    archived,
+    archivedAt,
     majorTasks
   };
 }
@@ -143,10 +151,15 @@ export function validateWorkspaceData(
     return { ok: false, error: 'Workspace contains invalid idea pool entries.' };
   }
 
+  if (boards.every((b) => b.archived)) {
+    boards[0] = { ...boards[0], archived: false, archivedAt: null };
+  }
+
+  const activeBoards = boards.filter((b) => !b.archived);
   const activeBoardId =
-    typeof raw.activeBoardId === 'string' && boards.some((b) => b.id === raw.activeBoardId)
+    typeof raw.activeBoardId === 'string' && activeBoards.some((b) => b.id === raw.activeBoardId)
       ? raw.activeBoardId
-      : boards[0].id;
+      : activeBoards[0].id;
 
   const subtaskCardWidth =
     typeof raw.subtaskCardWidth === 'number'
@@ -179,6 +192,8 @@ export function createWorkspaceBackup(
       name: board.name,
       createdAt: board.createdAt,
       updatedAt: board.updatedAt,
+      archived: Boolean(board.archived),
+      archivedAt: board.archived ? (board.archivedAt ?? null) : null,
       majorTasks: board.majorTasks.map((mt) => ({
         id: mt.id,
         title: mt.title,
@@ -231,10 +246,15 @@ export function validateAndConvertBackup(
     return { ok: false, error: '备份文件包含结构不完整的灵感池条目。' };
   }
 
+  if (boards.every((b) => b.archived)) {
+    boards[0] = { ...boards[0], archived: false, archivedAt: null };
+  }
+
+  const activeBoards = boards.filter((b) => !b.archived);
   const activeBoardId =
-    typeof raw.activeBoardId === 'string' && boards.some((b) => b.id === raw.activeBoardId)
+    typeof raw.activeBoardId === 'string' && activeBoards.some((b) => b.id === raw.activeBoardId)
       ? raw.activeBoardId
-      : boards[0].id;
+      : activeBoards[0].id;
 
   const theme: ThemeMode =
     raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : fallbackTheme;
@@ -355,6 +375,8 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
         name: '欢迎使用 TODOGraph',
         createdAt: now,
         updatedAt: now,
+        archived: false,
+        archivedAt: null,
         majorTasks: starterTasks
       }
     ],

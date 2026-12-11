@@ -49,6 +49,9 @@ function TaskGraphCanvasInner() {
   const rf = useReactFlow();
   const paneRef = useRef<HTMLElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const lastHandledFocusSeqRef = useRef<number>(0);
+  const lastHandledFitSeqRef = useRef<number>(-1);
+  const lastBoardIdRef = useRef<string>(activeBoard.id);
 
   const [contextMenu, setContextMenu] = useState<CanvasContextMenuState | null>(null);
   const [newTaskTitle, setNewTaskTitle] = useState('');
@@ -214,10 +217,13 @@ function TaskGraphCanvasInner() {
     };
   }, [contextMenu, closeContextMenu]);
 
-  // Smoothly focus a major task branch when clicked in the left sidebar
+  // Smoothly focus a major task branch ONLY when a brand-new focusRequest arrives
   useEffect(() => {
-    if (!focusRequest) return;
-    const major = activeBoard.majorTasks.find((mt) => mt.id === focusRequest.majorTaskId);
+    if (!focusRequest || focusRequest.seq === lastHandledFocusSeqRef.current) return;
+    lastHandledFocusSeqRef.current = focusRequest.seq;
+
+    const latestBoard = getActiveBoard(useAppStore.getState().workspace);
+    const major = latestBoard.majorTasks.find((mt) => mt.id === focusRequest.majorTaskId);
     if (!major) return;
 
     const targetIds: Array<{ id: string }> = [{ id: major.id }];
@@ -237,16 +243,25 @@ function TaskGraphCanvasInner() {
     }, 30);
 
     return () => clearTimeout(timer);
-  }, [focusRequest, activeBoard.majorTasks, rf]);
+  }, [focusRequest, rf]);
 
-  // Fit graph to viewport on hydration, board switch, auto-layout, drawer toggle, and batch insert
+  // Fit graph to viewport ONLY on explicit fitViewSeq updates or board switches (never on check/idea-pool edits)
   useEffect(() => {
-    if (activeBoard.majorTasks.length === 0) return;
+    const boardChanged = activeBoard.id !== lastBoardIdRef.current;
+    const seqChanged = fitViewSeq !== lastHandledFitSeqRef.current;
+    if (!boardChanged && !seqChanged) return;
+
+    lastBoardIdRef.current = activeBoard.id;
+    lastHandledFitSeqRef.current = fitViewSeq;
+
+    const latestBoard = getActiveBoard(useAppStore.getState().workspace);
+    if (latestBoard.majorTasks.length === 0) return;
+
     const timer = setTimeout(() => {
       void rf.fitView({ padding: 0.18, duration: 300, maxZoom: 1.1 });
     }, 60);
     return () => clearTimeout(timer);
-  }, [fitViewSeq, activeBoard.id, isIdeaPoolOpen, rf]);
+  }, [fitViewSeq, activeBoard.id, rf]);
 
   return (
     <main

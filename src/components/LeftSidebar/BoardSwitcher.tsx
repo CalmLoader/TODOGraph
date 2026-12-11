@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Archive,
   Check,
   Download,
   FolderPlus,
@@ -16,7 +17,12 @@ import {
   Upload,
   X
 } from 'lucide-react';
-import { getActiveBoard, useAppStore } from '../../store/useAppStore';
+import {
+  getActiveBoard,
+  getActiveBoards,
+  getArchivedBoards,
+  useAppStore
+} from '../../store/useAppStore';
 
 export function BoardSwitcher() {
   const workspace = useAppStore((s) => s.workspace);
@@ -26,7 +32,9 @@ export function BoardSwitcher() {
   const createBoard = useAppStore((s) => s.createBoard);
   const switchBoard = useAppStore((s) => s.switchBoard);
   const renameBoard = useAppStore((s) => s.renameBoard);
-  const deleteBoard = useAppStore((s) => s.deleteBoard);
+  const requestDeleteBoard = useAppStore((s) => s.requestDeleteBoard);
+  const archiveBoard = useAppStore((s) => s.archiveBoard);
+  const openArchivedBoards = useAppStore((s) => s.openArchivedBoards);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const setPinMode = useAppStore((s) => s.setPinMode);
   const toggleIdeaPool = useAppStore((s) => s.toggleIdeaPool);
@@ -34,8 +42,10 @@ export function BoardSwitcher() {
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
 
+  const activeBoards = getActiveBoards(workspace);
+  const archivedBoards = getArchivedBoards(workspace);
   const activeBoard = getActiveBoard(workspace);
-  const canDelete = workspace.boards.length > 1;
+  const canDelete = activeBoards.length > 1;
   const aiConfigured = Boolean(aiSettings.baseUrl.trim() && aiSettings.model.trim());
   const ideaCount = (workspace.ideas ?? []).length;
 
@@ -184,8 +194,12 @@ export function BoardSwitcher() {
           <button
             type="button"
             className="icon-btn"
-            onClick={openAiSettings}
-            title={aiConfigured ? `应用与 AI 设置 (${aiSettings.model})` : '应用与 AI 设置'}
+            onClick={() => openAiSettings('storage')}
+            title={
+              aiConfigured
+                ? `应用设置 · AI 已配置 (${aiSettings.model})`
+                : '应用设置（存储路径、定时备份、显示与 AI）'
+            }
             aria-label="AI 设置"
             style={{ position: 'relative' }}
           >
@@ -220,7 +234,30 @@ export function BoardSwitcher() {
             </button>
 
             {menuOpen && (
-              <div className="dropdown-menu" role="menu">
+              <div className="dropdown-menu" role="menu" style={{ minWidth: 184 }}>
+                <button
+                  type="button"
+                  className="dropdown-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    archiveBoard(activeBoard.id);
+                  }}
+                >
+                  <Archive size={14} />
+                  <span>归档当前看板</span>
+                </button>
+                <button
+                  type="button"
+                  className="dropdown-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    openArchivedBoards();
+                  }}
+                >
+                  <Archive size={14} style={{ color: 'var(--accent)' }} />
+                  <span style={{ flex: 1 }}>已归档看板</span>
+                  <span className="major-ratio-badge">{archivedBoards.length}</span>
+                </button>
                 <button
                   type="button"
                   className="dropdown-item"
@@ -253,7 +290,7 @@ export function BoardSwitcher() {
                   disabled={!canDelete}
                   onClick={() => {
                     setMenuOpen(false);
-                    deleteBoard(activeBoard.id);
+                    requestDeleteBoard(activeBoard.id);
                   }}
                 >
                   <Trash2 size={14} />
@@ -273,7 +310,7 @@ export function BoardSwitcher() {
             onChange={(e) => switchBoard(e.target.value)}
             aria-label="选择任务看板"
           >
-            {workspace.boards.map((board) => (
+            {activeBoards.map((board) => (
               <option key={board.id} value={board.id}>
                 {board.name}
               </option>
@@ -287,7 +324,7 @@ export function BoardSwitcher() {
             title="新建看板"
             aria-label="新建看板"
           >
-            <FolderPlus size={16} />
+            <FolderPlus size={15} />
           </button>
           <button
             type="button"
@@ -296,17 +333,26 @@ export function BoardSwitcher() {
             title="重命名看板"
             aria-label="重命名看板"
           >
-            <Pencil size={15} />
+            <Pencil size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => archiveBoard(activeBoard.id)}
+            title="归档当前看板"
+            aria-label="归档当前看板"
+          >
+            <Archive size={14} />
           </button>
           <button
             type="button"
             className="icon-btn danger"
             disabled={!canDelete}
-            onClick={() => deleteBoard(activeBoard.id)}
-            title={canDelete ? '删除当前看板' : '至少保留一个看板'}
+            onClick={() => requestDeleteBoard(activeBoard.id)}
+            title={canDelete ? '删除当前看板' : '至少保留一个活跃看板'}
             aria-label="删除看板"
           >
-            <Trash2 size={15} />
+            <Trash2 size={14} />
           </button>
         </div>
       ) : (
@@ -341,6 +387,19 @@ export function BoardSwitcher() {
             <X size={16} />
           </button>
         </div>
+      )}
+
+      {archivedBoards.length > 0 && (
+        <button
+          type="button"
+          className="archived-strip-btn"
+          onClick={openArchivedBoards}
+          title="查看或恢复已归档的看板"
+        >
+          <Archive size={13} style={{ color: 'var(--accent)' }} />
+          <span>已归档看板 ({archivedBoards.length})</span>
+          <span className="archived-strip-action">查看 / 恢复</span>
+        </button>
       )}
     </header>
   );

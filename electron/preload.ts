@@ -4,7 +4,9 @@ import type {
   BreakdownMajorTaskRequest,
   GenerateTasksRequest,
   PinMode,
+  StorageConfig,
   TodographApi,
+  UpdateStorageConfigRequest,
   WorkspaceData
 } from '../src/domain/types';
 
@@ -31,6 +33,23 @@ const api: TodographApi = {
       ipcRenderer.on('window:pinModeChanged', handler);
       return () => {
         ipcRenderer.removeListener('window:pinModeChanged', handler);
+      };
+    }
+  },
+  storage: {
+    getConfig: () => ipcRenderer.invoke('storage:getConfig'),
+    updateConfig: (request: UpdateStorageConfigRequest) =>
+      ipcRenderer.invoke('storage:updateConfig', request),
+    pickDirectory: (defaultPath?: string) =>
+      ipcRenderer.invoke('storage:pickDirectory', defaultPath),
+    openDirectory: (dirPath: string) => ipcRenderer.invoke('storage:openDirectory', dirPath),
+    runBackupNow: () => ipcRenderer.invoke('storage:runBackupNow'),
+    onBackupCompleted: (listener: (config: StorageConfig) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, config: StorageConfig) =>
+        listener(config);
+      ipcRenderer.on('storage:backupCompleted', handler);
+      return () => {
+        ipcRenderer.removeListener('storage:backupCompleted', handler);
       };
     }
   }

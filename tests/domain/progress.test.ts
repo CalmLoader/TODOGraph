@@ -24,6 +24,7 @@ describe('progress calculation', () => {
       remaining: 0,
       percentage: 0,
       majorTaskCount: 0,
+      completedMajorTaskCount: 0,
       majorTasks: [],
       segments: []
     });
@@ -54,6 +55,7 @@ describe('progress calculation', () => {
     expect(board.remaining).toBe(1);
     expect(board.percentage).toBe(75);
     expect(board.majorTaskCount).toBe(2);
+    expect(board.completedMajorTaskCount).toBe(1);
 
     expect(board.segments).toHaveLength(2);
     expect(board.segments[0].startFraction).toBeCloseTo(0);

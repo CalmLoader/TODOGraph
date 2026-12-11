@@ -189,8 +189,12 @@ export function CircularProgressRing({ progress, compact = false }: CircularProg
           <div className="stat-value">{progress.remaining}</div>
           <div className="stat-label">待完成</div>
         </div>
-        <div className="stat-pill">
-          <div className="stat-value">{progress.majorTaskCount}</div>
+        <div className="stat-pill" title="已完成大任务数 / 总大任务数">
+          <div
+            className={`stat-value${progress.majorTaskCount > 0 && progress.completedMajorTaskCount === progress.majorTaskCount ? ' done' : ''}`}
+          >
+            {progress.completedMajorTaskCount}/{progress.majorTaskCount}
+          </div>
           <div className="stat-label">大任务</div>
         </div>
       </div>

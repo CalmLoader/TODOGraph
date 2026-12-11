@@ -11,7 +11,7 @@ import {
   Trash2
 } from 'lucide-react';
 import { computeBoardProgress, computeMajorTaskProgress } from '../../domain/progress';
-import { getActiveBoard, useAppStore } from '../../store/useAppStore';
+import { getActiveBoard, getActiveBoards, useAppStore } from '../../store/useAppStore';
 import { CircularProgressRing } from '../LeftSidebar/CircularProgressRing';
 
 export function MiniPinnedView() {
@@ -25,6 +25,7 @@ export function MiniPinnedView() {
   const addIdea = useAppStore((s) => s.addIdea);
   const requestDeleteIdea = useAppStore((s) => s.requestDeleteIdea);
 
+  const activeBoards = getActiveBoards(workspace);
   const activeBoard = getActiveBoard(workspace);
   const ideas = workspace.ideas ?? [];
   const progress = useMemo(
@@ -57,7 +58,7 @@ export function MiniPinnedView() {
             onChange={(e) => switchBoard(e.target.value)}
             aria-label="切换看板"
           >
-            {workspace.boards.map((board) => (
+            {activeBoards.map((board) => (
               <option key={board.id} value={board.id}>
                 {board.name}
               </option>
