@@ -11,11 +11,12 @@ import {
   type Rectangle
 } from 'electron';
 import { promises as fs } from 'fs';
-import { join } from 'path';
+import { join, resolve } from 'path';
 import { computeBoardProgress } from '../src/domain/progress';
 import type {
   AiSettings,
   BreakdownMajorTaskRequest,
+  CliIntegrationInfo,
   ExportBackupResult,
   GenerateTasksRequest,
   ImportBackupResult,
@@ -25,11 +26,20 @@ import type {
   ThemeMode,
   UpdateStorageConfigRequest,
   UpdateStorageConfigResult,
-  WorkspaceData
+  WorkspaceData,
+  WorkspaceExternalUpdate,
+  WorkspaceSaveRequest,
+  WorkspaceSaveResult
 } from '../src/domain/types';
 import { AiService } from './aiService';
+import { ControlServer } from './controlServer';
 import { StorageManager } from './storageManager';
 import { createTrayIconPng } from './trayIcon';
+import {
+  acquireWorkspaceLock,
+  WorkspaceLockTimeoutError,
+  type WorkspaceLockHandle
+} from './workspaceLock';
 
 const NORMAL_MIN_SIZE = { width: 980, height: 640 };
 const MINI_MIN_SIZE = { width: 280, height: 320 };
@@ -43,9 +53,68 @@ let pinMode: PinMode = 'off';
 let normalBounds: Rectangle | null = null;
 let miniBounds: Rectangle | null = null;
 let storageManager: StorageManager;
+let controlServer: ControlServer | null = null;
+let configRootPath = '';
+let workspaceLock: WorkspaceLockHandle | null = null;
+let workspaceLockHeartbeat: ReturnType<typeof setInterval> | null = null;
+let pendingCorruptRecovery: { corruptBackupPath?: string } | null = null;
+let dataDirSwitchInProgress = false;
+let storageOperationQueue: Promise<unknown> = Promise.resolve();
 let backupTimer: ReturnType<typeof setInterval> | null = null;
 let startupBackupTimer: ReturnType<typeof setTimeout> | null = null;
 const aiService = new AiService();
+
+/**
+ * Serializes main-process workspace reads/writes/imports/data-dir switches.
+ * Live control-server commands are additionally serialized through
+ * ControlServer.runExclusive; the desktop session lock excludes offline CLI
+ * writers for the whole lifetime of the app.
+ */
+function runStorageExclusive<T>(task: () => Promise<T>): Promise<T> {
+  const run = storageOperationQueue.then(task, task);
+  storageOperationQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+function runHostExclusive<T>(task: () => Promise<T>): Promise<T> {
+  return controlServer ? controlServer.runExclusive(task) : task();
+}
+
+function normalizeForCompare(pathValue: string): string {
+  const resolved = resolve(pathValue);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+async function acquireDesktopSessionLock(dataDir: string): Promise<WorkspaceLockHandle> {
+  // Wait for any in-flight offline CLI write, then hold the lock for the
+  // desktop session's lifetime (heartbeat refreshed below) so offline CLI
+  // writers can never race the live host.
+  for (;;) {
+    try {
+      return await acquireWorkspaceLock(join(dataDir, 'workspace.lock'), {
+        operation: 'desktop-session',
+        timeoutMs: 3000
+      });
+    } catch (error) {
+      if (!(error instanceof WorkspaceLockTimeoutError)) throw error;
+      console.warn('Waiting for workspace lock held by another process...');
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
+    }
+  }
+}
+
+function startWorkspaceLockHeartbeat(): void {
+  if (workspaceLockHeartbeat) return;
+  workspaceLockHeartbeat = setInterval(() => {
+    const current = workspaceLock;
+    if (current) {
+      void current.renew();
+    }
+  }, 10_000);
+}
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -69,7 +138,7 @@ function clearBackupTimers(): void {
 
 async function runScheduledBackup(): Promise<void> {
   if (!storageManager) return;
-  const result = await storageManager.runAutoBackup();
+  const result = await runStorageExclusive(() => storageManager.runAutoBackup());
   if (result.ok && mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('storage:backupCompleted', result.config);
   }
@@ -265,23 +334,79 @@ function createTray(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('workspace:load', async () => {
-    const result = await storageManager.getService().loadWorkspace();
-    updateTrayTooltip(result.workspace);
-    return result;
+    return runStorageExclusive(async () => {
+      const result = await storageManager.getService().loadWorkspace();
+      updateTrayTooltip(result.workspace);
+      if (pendingCorruptRecovery) {
+        const recovery = pendingCorruptRecovery;
+        pendingCorruptRecovery = null;
+        return {
+          ...result,
+          recoveredFromCorrupt: true,
+          ...(recovery.corruptBackupPath
+            ? { corruptBackupPath: recovery.corruptBackupPath }
+            : {})
+        };
+      }
+      return result;
+    });
   });
 
-  ipcMain.handle('workspace:save', async (_event, data: WorkspaceData) => {
-    try {
-      await storageManager.getService().saveWorkspace(data);
-      updateTrayTooltip(data);
-      return { ok: true as const };
-    } catch (error) {
-      return {
-        ok: false as const,
-        error: error instanceof Error ? error.message : String(error)
-      };
+  ipcMain.handle(
+    'workspace:save',
+    async (_event, request: WorkspaceSaveRequest): Promise<WorkspaceSaveResult> => {
+      try {
+        if (
+          !request ||
+          typeof request !== 'object' ||
+          !('workspace' in request) ||
+          typeof request.baseRevision !== 'string'
+        ) {
+          return { ok: false, error: 'Invalid save request.' };
+        }
+        const serviceAtReceipt = storageManager.getService();
+        const switchInProgressAtReceipt = dataDirSwitchInProgress;
+        return await runStorageExclusive(async () => {
+          const currentService = storageManager.getService();
+          if (switchInProgressAtReceipt || currentService !== serviceAtReceipt) {
+            // The data directory switched (or is switching) while this renderer
+            // save was queued. Applying the old workspace to the new directory
+            // would clobber data, so return a conflict with the latest state.
+            try {
+              const latest = await currentService.loadWorkspace();
+              return {
+                ok: false as const,
+                conflict: true as const,
+                error:
+                  'Workspace data directory changed while saving; the latest workspace was reloaded instead.',
+                latestWorkspace: latest.workspace,
+                latestRevision: latest.revision
+              };
+            } catch (error) {
+              return {
+                ok: false as const,
+                error: error instanceof Error ? error.message : String(error)
+              };
+            }
+          }
+          const result = await currentService.saveWorkspace(request.workspace, {
+            baseRevision: request.baseRevision
+          });
+          if (result.ok) {
+            updateTrayTooltip(request.workspace);
+          } else if (result.conflict === true) {
+            updateTrayTooltip(result.latestWorkspace);
+          }
+          return result;
+        });
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error)
+        };
+      }
     }
-  });
+  );
 
   ipcMain.handle(
     'workspace:exportBackup',
@@ -338,31 +463,34 @@ function registerIpcHandlers(): void {
       }
 
       const filePath = result.filePaths[0];
-      let resolvedTheme: ThemeMode = fallbackTheme ?? 'dark';
-      if (!fallbackTheme) {
-        try {
-          const current = await storageManager.getService().loadWorkspace();
-          resolvedTheme = current.workspace.theme;
-        } catch {
-          resolvedTheme = 'dark';
+      return runStorageExclusive(async (): Promise<ImportBackupResult> => {
+        let resolvedTheme: ThemeMode = fallbackTheme ?? 'dark';
+        if (!fallbackTheme) {
+          try {
+            const current = await storageManager.getService().loadWorkspace();
+            resolvedTheme = current.workspace.theme;
+          } catch {
+            resolvedTheme = 'dark';
+          }
         }
-      }
-      const imported = await storageManager
-        .getService()
-        .importBackupFromFile(filePath, resolvedTheme);
+        const imported = await storageManager
+          .getService()
+          .importBackupFromFile(filePath, resolvedTheme);
 
-      if (!imported.ok) {
-        return { canceled: false, ok: false, error: imported.error };
-      }
+        if (!imported.ok) {
+          return { canceled: false, ok: false, error: imported.error };
+        }
 
-      updateTrayTooltip(imported.workspace);
+        updateTrayTooltip(imported.workspace);
 
-      return {
-        canceled: false,
-        ok: true,
-        filePath,
-        workspace: imported.workspace
-      };
+        return {
+          canceled: false,
+          ok: true,
+          filePath,
+          workspace: imported.workspace,
+          revision: imported.revision
+        };
+      });
     }
   );
 
@@ -407,14 +535,102 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'storage:updateConfig',
     async (_event, request: UpdateStorageConfigRequest): Promise<UpdateStorageConfigResult> => {
-      const result = await storageManager.updateConfig(request);
-      if (result.ok) {
-        if (result.workspace) {
-          updateTrayTooltip(result.workspace);
-        }
-        rescheduleBackupTimer(false);
-      }
-      return result;
+      return runStorageExclusive(() =>
+        runHostExclusive(async () => {
+          const rawDir = request.dataDir.trim();
+          const targetDataDir = rawDir ? resolve(rawDir) : resolve(configRootPath);
+          const currentDataDir = storageManager.getActiveDataDir();
+          const targetChanged =
+            normalizeForCompare(targetDataDir) !== normalizeForCompare(currentDataDir);
+
+          if (targetChanged) {
+            // Renderer saves received during the switch are rejected instead of
+            // letting an old workspace overwrite the newly active directory.
+            dataDirSwitchInProgress = true;
+          }
+
+          try {
+            let targetLock: WorkspaceLockHandle | null = null;
+            if (targetChanged) {
+              try {
+                targetLock = await acquireWorkspaceLock(
+                  join(targetDataDir, 'workspace.lock'),
+                  { operation: 'desktop-session', timeoutMs: 10_000 }
+                );
+              } catch (error) {
+                if (error instanceof WorkspaceLockTimeoutError) {
+                  return {
+                    ok: false,
+                    error: '目标数据目录正在被其他进程（如 CLI）写入，请稍后重试。'
+                  };
+                }
+                return {
+                  ok: false,
+                  error: error instanceof Error ? error.message : String(error)
+                };
+              }
+            }
+
+            let result: UpdateStorageConfigResult;
+            try {
+              result = await storageManager.updateConfig(request, {
+                lockTarget: false
+              });
+            } catch (error) {
+              await targetLock?.release().catch(() => undefined);
+              console.error('Failed to switch workspace data directory:', error);
+              return {
+                ok: false,
+                error: error instanceof Error ? error.message : String(error)
+              };
+            }
+
+            if (!result.ok) {
+              await targetLock?.release();
+              return result;
+            }
+
+            if (targetLock) {
+              // The source lock is held for the session; swap to the new
+              // directory's session lock only after the migration succeeded.
+              workspaceLock?.releaseSync();
+              workspaceLock = targetLock;
+              targetLock = null;
+            }
+
+            try {
+              if (result.workspace) {
+                updateTrayTooltip(result.workspace);
+              }
+            } catch {
+              // Tray may already be destroyed during shutdown.
+            }
+
+            try {
+              await controlServer?.updateRuntime();
+            } catch (error) {
+              console.error('Failed to update control runtime descriptor:', error);
+              // Fail safe: stop advertising a channel whose dataDir may be stale.
+              try {
+                await controlServer?.close();
+              } catch {
+                // Ignore close failures.
+              }
+              controlServer = null;
+            }
+            try {
+              rescheduleBackupTimer(false);
+            } catch (error) {
+              console.error('Failed to reschedule backup timer:', error);
+            }
+            return result;
+          } finally {
+            if (targetChanged) {
+              dataDirSwitchInProgress = false;
+            }
+          }
+        })
+      );
     }
   );
 
@@ -459,11 +675,29 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('storage:runBackupNow', async (): Promise<RunBackupNowResult> => {
-    const result = await storageManager.runAutoBackup();
+    const result = await runStorageExclusive(() => storageManager.runAutoBackup());
     if (result.ok && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('storage:backupCompleted', result.config);
     }
     return result;
+  });
+
+  ipcMain.handle('cli:getInfo', async (): Promise<CliIntegrationInfo> => {
+    return {
+      channelActive: Boolean(controlServer?.isRunning()),
+      dataDir: storageManager.getActiveDataDir(),
+      configRoot: configRootPath,
+      appVersion: app.getVersion(),
+      runtimeFile: join(configRootPath, 'runtime.json'),
+      commands: [
+        'todograph.exe status --json',
+        'todograph.exe board list --json',
+        'todograph.exe task list --board "看板名" --json',
+        'todograph.exe task add "新任务" --board "看板名" --json',
+        'todograph.exe task copy "任务名" --new-board "副本看板" --json',
+        'todograph.exe undo --json'
+      ]
+    };
   });
 }
 
@@ -542,8 +776,63 @@ if (gotSingleInstanceLock) {
 
   app.whenReady().then(async () => {
     const configRoot = process.env.TODOGRAPH_USER_DATA_DIR || app.getPath('userData');
+    configRootPath = configRoot;
     storageManager = new StorageManager(configRoot);
     await storageManager.init();
+
+    // Wait for any in-flight offline CLI write, then hold the session lock for
+    // the entire lifetime of the desktop app (heartbeat refreshed while alive).
+    try {
+      workspaceLock = await acquireDesktopSessionLock(storageManager.getActiveDataDir());
+    } catch (error) {
+      console.error('Failed to acquire workspace lock on startup:', error);
+      dialog.showErrorBox(
+        'TODOGraph 启动失败',
+        `无法锁定工作区：${error instanceof Error ? error.message : String(error)}`
+      );
+      app.quit();
+      return;
+    }
+    startWorkspaceLockHeartbeat();
+
+    try {
+      const preload = await storageManager.getService().loadWorkspace();
+      if (preload.recoveredFromCorrupt) {
+        pendingCorruptRecovery = {
+          ...(preload.corruptBackupPath
+            ? { corruptBackupPath: preload.corruptBackupPath }
+            : {})
+        };
+      }
+    } catch (error) {
+      console.error('Failed to preload workspace during startup:', error);
+    }
+
+    controlServer = new ControlServer({
+      configRoot,
+      appVersion: app.getVersion(),
+      getStorageService: () => storageManager.getService(),
+      getDataDir: () => storageManager.getActiveDataDir(),
+      onWorkspaceCommitted: ({ workspace, revision, op }) => {
+        updateTrayTooltip(workspace);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          const update: WorkspaceExternalUpdate = {
+            workspace,
+            revision,
+            source: 'cli',
+            ...(op ? { op } : {})
+          };
+          mainWindow.webContents.send('workspace:externalUpdated', update);
+        }
+      }
+    });
+    try {
+      await controlServer.start();
+    } catch (error) {
+      console.error('Failed to start control server:', error);
+      controlServer = null;
+    }
+
     Menu.setApplicationMenu(null);
     registerIpcHandlers();
     createTray();
@@ -558,9 +847,25 @@ if (gotSingleInstanceLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     clearBackupTimers();
+    if (workspaceLockHeartbeat) {
+      clearInterval(workspaceLockHeartbeat);
+      workspaceLockHeartbeat = null;
+    }
+    controlServer?.closeSync();
+    controlServer = null;
+    workspaceLock?.releaseSync();
+    workspaceLock = null;
     if (tray && !tray.isDestroyed()) {
       tray.destroy();
       tray = null;
+    }
+  });
+
+  process.on('exit', () => {
+    try {
+      workspaceLock?.releaseSync();
+    } catch {
+      // Best-effort lock cleanup on process exit.
     }
   });
 

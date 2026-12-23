@@ -7,15 +7,25 @@ import type {
   StorageConfig,
   TodographApi,
   UpdateStorageConfigRequest,
-  WorkspaceData
+  WorkspaceData,
+  WorkspaceExternalUpdate,
+  WorkspaceSaveRequest
 } from '../src/domain/types';
 
 const api: TodographApi = {
   workspace: {
     load: () => ipcRenderer.invoke('workspace:load'),
-    save: (data: WorkspaceData) => ipcRenderer.invoke('workspace:save', data),
+    save: (request: WorkspaceSaveRequest) => ipcRenderer.invoke('workspace:save', request),
     exportBackup: (data: WorkspaceData) => ipcRenderer.invoke('workspace:exportBackup', data),
-    importBackup: () => ipcRenderer.invoke('workspace:importBackup')
+    importBackup: () => ipcRenderer.invoke('workspace:importBackup'),
+    onExternalUpdated: (listener: (update: WorkspaceExternalUpdate) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, update: WorkspaceExternalUpdate) =>
+        listener(update);
+      ipcRenderer.on('workspace:externalUpdated', handler);
+      return () => {
+        ipcRenderer.removeListener('workspace:externalUpdated', handler);
+      };
+    }
   },
   ai: {
     getSettings: () => ipcRenderer.invoke('ai:getSettings'),
@@ -52,6 +62,9 @@ const api: TodographApi = {
         ipcRenderer.removeListener('storage:backupCompleted', handler);
       };
     }
+  },
+  cli: {
+    getInfo: () => ipcRenderer.invoke('cli:getInfo')
   }
 };
 

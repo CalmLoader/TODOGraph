@@ -19,6 +19,7 @@
     "electron/**/*",
     "src/domain/**/*",
     "src/store/**/*",
+    "cli/**/*",
     "tests/**/*"
   ]
 }

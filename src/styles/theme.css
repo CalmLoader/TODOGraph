@@ -746,7 +746,24 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
+}
+
+.major-footer .node-chip-group {
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.major-footer .node-chip {
+  padding: 0 6px;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.major-footer .node-mini-icon {
+  width: 22px;
+  flex-shrink: 0;
 }
 
 .node-chip-group {

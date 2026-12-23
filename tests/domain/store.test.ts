@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { TodographApi } from '../../src/domain/types';
+import type { TodographApi, WorkspaceSaveResult } from '../../src/domain/types';
 import { createStarterWorkspace } from '../../src/domain/validation';
 import {
   createAppStore,
@@ -15,7 +15,7 @@ function createMockApi(): {
   breakdownSpy: ReturnType<typeof vi.fn>;
 } {
   const starter = createStarterWorkspace('2026-01-01T00:00:00.000Z');
-  const saveSpy = vi.fn().mockResolvedValue({ ok: true });
+  const saveSpy = vi.fn().mockResolvedValue({ ok: true, revision: 'rev-test' });
   const generateSpy = vi.fn().mockResolvedValue({
     ok: true,
     data: [{ title: 'AI 规划任务', subtasks: ['步骤 1', '步骤 2'] }]
@@ -27,10 +27,11 @@ function createMockApi(): {
 
   const api: TodographApi = {
     workspace: {
-      load: vi.fn().mockResolvedValue({ workspace: starter }),
+      load: vi.fn().mockResolvedValue({ workspace: starter, revision: 'rev-starter' }),
       save: saveSpy,
       exportBackup: vi.fn().mockResolvedValue({ canceled: false, ok: true, filePath: 'out.json' }),
-      importBackup: vi.fn().mockResolvedValue({ canceled: true })
+      importBackup: vi.fn().mockResolvedValue({ canceled: true }),
+      onExternalUpdated: vi.fn().mockReturnValue(() => {})
     },
     ai: {
       getSettings: vi
@@ -94,6 +95,16 @@ function createMockApi(): {
         }
       }),
       onBackupCompleted: vi.fn().mockReturnValue(() => {})
+    },
+    cli: {
+      getInfo: vi.fn().mockResolvedValue({
+        channelActive: true,
+        dataDir: 'C:\\mock\\data',
+        configRoot: 'C:\\mock\\data',
+        appVersion: '1.0.0',
+        runtimeFile: 'C:\\mock\\data\\runtime.json',
+        commands: ['todograph.exe status --json']
+      })
     }
   };
 
@@ -398,5 +409,346 @@ describe('useAppStore', () => {
     store.getState().requestDeleteBoard(starterId);
     store.getState().confirmPendingDelete();
     expect(getArchivedBoards(store.getState().workspace)).toHaveLength(0);
+  });
+
+  it('copy actions duplicate major task branches and whole boards with fresh IDs and layout', async () => {
+    const { api, saveSpy } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const board = getActiveBoard(store.getState().workspace);
+    const source = board.majorTasks[0];
+    const beforeCount = board.majorTasks.length;
+
+    const branchResult = store.getState().copyMajorTasksToBoard(board.id, [source.id], {
+      targetBoardId: board.id
+    });
+    expect(branchResult.ok).toBe(true);
+    if (branchResult.ok) {
+      expect(branchResult.copiedCount).toBe(1);
+      expect(branchResult.boardName).toBe(board.name);
+    }
+    const afterBranch = getActiveBoard(store.getState().workspace);
+    expect(afterBranch.majorTasks).toHaveLength(beforeCount + 1);
+    const copy = afterBranch.majorTasks[afterBranch.majorTasks.length - 1];
+    expect(copy.id).not.toBe(source.id);
+    expect(copy.subtasks.map((s) => s.title)).toEqual(source.subtasks.map((s) => s.title));
+    expect(copy.subtasks.every((s) => s.completed === false)).toBe(true);
+    expect(afterBranch.majorTasks[0].id).toBe(source.id);
+
+    const newBoardResult = store.getState().copyBoard(board.id, {
+      mode: 'new-board',
+      newBoardName: 'Branch Copy'
+    });
+    expect(newBoardResult.ok).toBe(true);
+    if (newBoardResult.ok) {
+      expect(newBoardResult.createdBoardId).toBeTruthy();
+      expect(getActiveBoard(store.getState().workspace).name).toBe('Branch Copy');
+      const newBoardId = newBoardResult.targetBoardId;
+
+      // Merge the new board back into the original board.
+      const mergeResult = store.getState().copyBoard(newBoardId, {
+        mode: 'merge-into',
+        targetBoardId: board.id
+      });
+      expect(mergeResult.ok).toBe(true);
+      const original = store.getState().workspace.boards.find((b) => b.id === board.id)!;
+      expect(original.majorTasks.length).toBeGreaterThan(beforeCount + 1);
+    }
+
+    const invalid = store.getState().copyMajorTasksToBoard(board.id, ['missing'], {
+      targetBoardId: board.id
+    });
+    expect(invalid).toMatchObject({ ok: false });
+
+    await store.getState().flushSave();
+    expect(saveSpy).toHaveBeenCalled();
+  });
+
+  it('supports in-store clipboard copy/paste across boards with fresh IDs', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const boardA = getActiveBoard(store.getState().workspace);
+    const original = boardA.majorTasks[0];
+
+    expect(store.getState().pasteCopiedMajorTasks()).toEqual([]);
+    expect(store.getState().copySelectedMajorTasks([original.id])).toBe(1);
+    expect(store.getState().copiedMajorTasks?.majorTasks[0].id).toBe(original.id);
+    expect(store.getState().copiedMajorTasks?.sourceBoardId).toBe(boardA.id);
+
+    // Editing the source after copying does not alter the captured clipboard.
+    store.getState().renameMajorTask(original.id, 'Edited After Copy');
+
+    store.getState().createBoard('Paste Board');
+    const boardB = getActiveBoard(store.getState().workspace);
+    expect(boardB.id).not.toBe(boardA.id);
+
+    const pasted = store.getState().pasteCopiedMajorTasks();
+    expect(pasted).toHaveLength(1);
+    const pastedBoard = getActiveBoard(store.getState().workspace);
+    expect(pastedBoard.id).toBe(boardB.id);
+    expect(pastedBoard.majorTasks).toHaveLength(1);
+    expect(pastedBoard.majorTasks[0].id).toBe(pasted[0]);
+    expect(pastedBoard.majorTasks[0].title).toBe(original.title);
+    expect(pastedBoard.majorTasks[0].id).not.toBe(original.id);
+    expect(pastedBoard.majorTasks[0].subtasks.every((s) => s.completed === false)).toBe(true);
+
+    // Repeated paste regenerates IDs again.
+    const pastedAgain = store.getState().pasteCopiedMajorTasks();
+    expect(pastedAgain[0]).not.toBe(pasted[0]);
+    expect(getActiveBoard(store.getState().workspace).majorTasks).toHaveLength(2);
+
+    // Clipboard survives board switches and pastes into the now-active board.
+    store.getState().switchBoard(boardA.id);
+    const beforeA = getActiveBoard(store.getState().workspace).majorTasks.length;
+    const pastedToA = store.getState().pasteCopiedMajorTasks();
+    expect(pastedToA).toHaveLength(1);
+    expect(getActiveBoard(store.getState().workspace).majorTasks).toHaveLength(beforeA + 1);
+    expect(getActiveBoard(store.getState().workspace).majorTasks.some((t) => t.id === pastedToA[0])).toBe(
+      true
+    );
+  });
+
+  it('opens and closes copy dialogs for major task branches and whole boards', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+    const board = getActiveBoard(store.getState().workspace);
+    const major = board.majorTasks[0];
+
+    expect(store.getState().copyDialog).toBeNull();
+    store.getState().openCopyMajorTasksDialog([major.id]);
+    expect(store.getState().copyDialog).toEqual({
+      mode: 'major',
+      sourceBoardId: board.id,
+      majorTaskIds: [major.id]
+    });
+    store.getState().closeCopyDialog();
+    expect(store.getState().copyDialog).toBeNull();
+
+    store.getState().openCopyMajorTasksDialog(['missing']);
+    expect(store.getState().copyDialog).toBeNull();
+
+    store.getState().openCopyBoardDialog();
+    expect(store.getState().copyDialog).toEqual({
+      mode: 'board',
+      sourceBoardId: board.id
+    });
+    store.getState().openCopyBoardDialog('missing');
+    expect(store.getState().copyDialog).toEqual({
+      mode: 'board',
+      sourceBoardId: board.id
+    });
+    store.getState().closeCopyDialog();
+    expect(store.getState().copyDialog).toBeNull();
+  });
+
+  it('sends baseRevision on saves and advances the store revision after each commit', async () => {
+    const { api, saveSpy } = createMockApi();
+    saveSpy.mockReset();
+    saveSpy
+      .mockResolvedValueOnce({ ok: true, revision: 'rev-1' })
+      .mockResolvedValue({ ok: true, revision: 'rev-2' });
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+    expect(store.getState().revision).toBe('rev-starter');
+
+    const id = store.getState().addMajorTask('Revisioned Task')!;
+    await store.getState().flushSave();
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(saveSpy).toHaveBeenLastCalledWith({
+      workspace: expect.any(Object),
+      baseRevision: 'rev-starter'
+    });
+    expect(store.getState().revision).toBe('rev-1');
+
+    store.getState().renameMajorTask(id, 'Renamed Revisioned Task');
+    await store.getState().flushSave();
+    expect(saveSpy).toHaveBeenCalledTimes(2);
+    expect(saveSpy).toHaveBeenLastCalledWith({
+      workspace: expect.any(Object),
+      baseRevision: 'rev-1'
+    });
+    expect(store.getState().revision).toBe('rev-2');
+  });
+
+  it('syncs the latest workspace/ revision and drops pending local data when a stale save conflicts', async () => {
+    const { api, saveSpy } = createMockApi();
+    saveSpy.mockReset();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const latestWorkspace = {
+      ...store.getState().workspace,
+      theme: 'light' as const
+    };
+    saveSpy.mockResolvedValueOnce({
+      ok: false,
+      conflict: true,
+      error: 'stale base revision',
+      latestWorkspace,
+      latestRevision: 'rev-latest'
+    });
+
+    const localId = store.getState().addMajorTask('Stale Local Change')!;
+    expect(
+      getActiveBoard(store.getState().workspace).majorTasks.some((t) => t.id === localId)
+    ).toBe(true);
+
+    await store.getState().flushSave();
+    expect(store.getState().workspace.theme).toBe('light');
+    expect(
+      getActiveBoard(store.getState().workspace).majorTasks.some((t) => t.id === localId)
+    ).toBe(false);
+    expect(store.getState().revision).toBe('rev-latest');
+    expect(store.getState().notice?.kind).toBe('warning');
+
+    // Pending stale data was dropped: another flush must not re-save it.
+    const callsAfterConflict = saveSpy.mock.calls.length;
+    await store.getState().flushSave();
+    expect(saveSpy.mock.calls.length).toBe(callsAfterConflict);
+
+    // New edits now build on the synced revision.
+    saveSpy.mockResolvedValue({ ok: true, revision: 'rev-next' });
+    store.getState().addMajorTask('After Conflict');
+    await store.getState().flushSave();
+    expect(saveSpy).toHaveBeenLastCalledWith({
+      workspace: expect.any(Object),
+      baseRevision: 'rev-latest'
+    });
+    expect(store.getState().revision).toBe('rev-next');
+  });
+
+  it('applies external workspace updates immediately and cancels pending stale saves', async () => {
+    const { api, saveSpy } = createMockApi();
+    const store = createAppStore(() => api, 5000);
+    await store.getState().hydrate();
+    const board = getActiveBoard(store.getState().workspace);
+    const firstMajorId = board.majorTasks[0].id;
+
+    store.getState().addMajorTask('Unsaved Local Task');
+    store.getState().requestDeleteMajorTask(firstMajorId);
+    store.getState().requestFocusMajorTask(firstMajorId);
+    expect(store.getState().pendingDelete).not.toBeNull();
+    expect(store.getState().focusRequest).not.toBeNull();
+
+    const externalWorkspace = {
+      ...store.getState().workspace,
+      theme: 'light' as const
+    };
+    store.getState().syncExternalWorkspace({
+      workspace: externalWorkspace,
+      revision: 'rev-external',
+      source: 'cli'
+    });
+
+    expect(store.getState().workspace.theme).toBe('light');
+    expect(store.getState().revision).toBe('rev-external');
+    expect(store.getState().focusRequest).toBeNull();
+    expect(store.getState().pendingDelete).toBeNull();
+    expect(store.getState().notice?.kind).toBe('warning');
+
+    await store.getState().flushSave();
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+
+  it('ignores stale in-flight save results after syncExternalWorkspace updates the revision', async () => {
+    const { api, saveSpy } = createMockApi();
+    saveSpy.mockReset();
+
+    let resolveInFlight!: (value: WorkspaceSaveResult) => void;
+    const inFlightPromise = new Promise<WorkspaceSaveResult>((resolve) => {
+      resolveInFlight = resolve;
+    });
+    saveSpy.mockReturnValueOnce(inFlightPromise);
+
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+    store.getState().openCopyBoardDialog();
+    expect(store.getState().copyDialog).not.toBeNull();
+
+    // Start an in-flight save from a local edit.
+    store.getState().addMajorTask('In-Flight Local Task');
+    expect(saveSpy).toHaveBeenCalledTimes(1);
+
+    // Before that save finishes, an external CLI update arrives.
+    const externalWorkspace = {
+      ...store.getState().workspace,
+      theme: 'light' as const
+    };
+    store.getState().syncExternalWorkspace({
+      workspace: externalWorkspace,
+      revision: 'rev-external-new',
+      source: 'cli'
+    });
+    expect(store.getState().revision).toBe('rev-external-new');
+    expect(store.getState().copyDialog).toBeNull();
+    expect(store.getState().notice?.kind).toBe('warning');
+
+    // Now the stale in-flight save resolves with an older revision; it MUST NOT clobber rev-external-new.
+    resolveInFlight({ ok: true, revision: 'rev-old-stale' });
+    await store.getState().flushSave();
+    expect(store.getState().revision).toBe('rev-external-new');
+    expect(store.getState().workspace.theme).toBe('light');
+
+    // Subsequent edits save against rev-external-new.
+    saveSpy.mockResolvedValueOnce({ ok: true, revision: 'rev-after-sync' });
+    store.getState().addMajorTask('Post-Sync Edit');
+    await store.getState().flushSave();
+    expect(saveSpy).toHaveBeenLastCalledWith({
+      workspace: expect.any(Object),
+      baseRevision: 'rev-external-new'
+    });
+    expect(store.getState().revision).toBe('rev-after-sync');
+  });
+
+  it('hydrate cancels pending local saves and adopts the loaded server workspace', async () => {
+    const { api, saveSpy } = createMockApi();
+    const store = createAppStore(() => api, 5000);
+
+    // The UI should be gated on `hydrated`, but guard the store itself too: an
+    // edit made against the starter workspace before hydration must not be
+    // written with the newly loaded revision after hydrate replaces it.
+    store.getState().addMajorTask('Pre-hydrate local edit');
+    expect(
+      getActiveBoard(store.getState().workspace).majorTasks.some(
+        (task) => task.title === 'Pre-hydrate local edit'
+      )
+    ).toBe(true);
+
+    await store.getState().hydrate();
+    expect(store.getState().hydrated).toBe(true);
+    expect(store.getState().revision).toBe('rev-starter');
+    expect(
+      getActiveBoard(store.getState().workspace).majorTasks.some(
+        (task) => task.title === 'Pre-hydrate local edit'
+      )
+    ).toBe(false);
+
+    await store.getState().flushSave();
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+
+  it('warns the user when a CLI undo/restore replaces the saved workspace', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const updatedWorkspace = {
+      ...store.getState().workspace,
+      theme: 'light' as const
+    };
+    store.getState().syncExternalWorkspace({
+      workspace: updatedWorkspace,
+      revision: 'rev-restored',
+      source: 'cli',
+      op: 'snapshot.restore'
+    });
+    expect(store.getState().workspace.theme).toBe('light');
+    expect(store.getState().revision).toBe('rev-restored');
+    expect(store.getState().notice?.kind).toBe('warning');
+    expect(store.getState().notice?.message).toContain('回滚或恢复');
   });
 });

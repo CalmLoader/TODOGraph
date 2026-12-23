@@ -105,6 +105,8 @@ export type UpdateStorageConfigResult =
       config: StorageConfig;
       migrated: 'unchanged' | 'migrated' | 'loaded_existing';
       workspace?: WorkspaceData;
+      /** Revision of `workspace` when one is returned (or of the active workspace). */
+      revision?: string;
       aiSettings?: AiSettings;
     }
   | { ok: false; error: string };
@@ -162,8 +164,44 @@ export type AiResult<T> =
 
 export interface WorkspaceLoadResult {
   workspace: WorkspaceData;
+  /** Deterministic content-derived revision of the loaded workspace. */
+  revision: string;
   recoveredFromCorrupt?: boolean;
   corruptBackupPath?: string;
+}
+
+export interface WorkspaceSaveRequest {
+  workspace: WorkspaceData;
+  /** Revision the renderer edited against; used to reject stale overwrites. */
+  baseRevision: string;
+}
+
+export type WorkspaceSaveResult =
+  | { ok: true; revision: string }
+  | {
+      ok: false;
+      conflict: true;
+      error: string;
+      latestWorkspace: WorkspaceData;
+      latestRevision: string;
+    }
+  | { ok: false; conflict?: false; error: string };
+
+export interface WorkspaceExternalUpdate {
+  workspace: WorkspaceData;
+  revision: string;
+  source: string;
+  /** Optional semantic op that produced the update (e.g. "undo", "snapshot.restore"). */
+  op?: string;
+}
+
+export interface CliIntegrationInfo {
+  channelActive: boolean;
+  dataDir: string;
+  configRoot: string;
+  appVersion: string;
+  runtimeFile: string;
+  commands: string[];
 }
 
 export type ExportBackupResult =
@@ -173,7 +211,13 @@ export type ExportBackupResult =
 
 export type ImportBackupResult =
   | { canceled: true }
-  | { canceled: false; ok: true; filePath: string; workspace: WorkspaceData }
+  | {
+      canceled: false;
+      ok: true;
+      filePath: string;
+      workspace: WorkspaceData;
+      revision: string;
+    }
   | { canceled: false; ok: false; error: string };
 
 export interface GenerateTasksRequest {
@@ -190,9 +234,10 @@ export interface BreakdownMajorTaskRequest {
 export interface TodographApi {
   workspace: {
     load: () => Promise<WorkspaceLoadResult>;
-    save: (data: WorkspaceData) => Promise<{ ok: true } | { ok: false; error: string }>;
+    save: (request: WorkspaceSaveRequest) => Promise<WorkspaceSaveResult>;
     exportBackup: (data: WorkspaceData) => Promise<ExportBackupResult>;
     importBackup: () => Promise<ImportBackupResult>;
+    onExternalUpdated: (listener: (update: WorkspaceExternalUpdate) => void) => () => void;
   };
   ai: {
     getSettings: () => Promise<AiSettings>;
@@ -216,6 +261,9 @@ export interface TodographApi {
     openDirectory: (dirPath: string) => Promise<{ ok: true } | { ok: false; error: string }>;
     runBackupNow: () => Promise<RunBackupNowResult>;
     onBackupCompleted: (listener: (config: StorageConfig) => void) => () => void;
+  };
+  cli: {
+    getInfo: () => Promise<CliIntegrationInfo>;
   };
 }
 

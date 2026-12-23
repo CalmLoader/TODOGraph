@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Clock,
+  Copy,
   Eye,
   EyeOff,
   FolderOpen,
@@ -11,6 +12,7 @@ import {
   Save,
   Settings2,
   Sparkles,
+  Terminal,
   X
 } from 'lucide-react';
 import {
@@ -22,9 +24,19 @@ import {
   MAX_SUBTASK_CARD_WIDTH,
   MIN_BACKUP_INTERVAL_MINUTES,
   MIN_MAX_BACKUPS,
-  MIN_SUBTASK_CARD_WIDTH
+  MIN_SUBTASK_CARD_WIDTH,
+  type CliIntegrationInfo
 } from '../../domain/types';
 import { useAppStore } from '../../store/useAppStore';
+
+const CLI_FALLBACK_COMMANDS = [
+  'todograph.exe status --json',
+  'todograph.exe board list --json',
+  'todograph.exe task list --board "看板名" --json',
+  'todograph.exe task add "新任务" --board "看板名" --json',
+  'todograph.exe task copy "任务名" --new-board "副本看板" --json',
+  'todograph.exe undo --json'
+];
 
 const AI_PRESETS = [
   { label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
@@ -91,6 +103,10 @@ export function AiSettingsModal() {
   const [model, setModel] = useState(aiSettings.model);
   const [showKey, setShowKey] = useState(false);
 
+  // CLI integration info state
+  const [cliInfo, setCliInfo] = useState<CliIntegrationInfo | null>(null);
+  const [cliLoading, setCliLoading] = useState(false);
+
   const [validationError, setValidationError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -119,7 +135,41 @@ export function AiSettingsModal() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isOpen, closeAiSettings]);
 
+  useEffect(() => {
+    if (!isOpen || settingsTab !== 'cli') return;
+    let cancelled = false;
+    setCliLoading(true);
+    const infoPromise = window.todographApi?.cli?.getInfo
+      ? window.todographApi.cli.getInfo()
+      : Promise.resolve(null);
+    void infoPromise
+      .then((info) => {
+        if (!cancelled) setCliInfo(info);
+      })
+      .catch(() => {
+        if (!cancelled) setCliInfo(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCliLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, settingsTab]);
+
   if (!isOpen) return null;
+
+  const handleCopyCliCommand = async (command: string) => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(command);
+      showNotice('success', '命令已复制到剪贴板。');
+    } catch {
+      showNotice('error', '复制失败，请手动选择命令文本复制。');
+    }
+  };
 
   const handlePickDataDir = async () => {
     const res = await window.todographApi?.storage?.pickDirectory(dataDir || undefined);
@@ -334,6 +384,19 @@ export function AiSettingsModal() {
           >
             <Sparkles size={14} />
             <span>AI 接口</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={settingsTab === 'cli'}
+            className={`settings-tab${settingsTab === 'cli' ? ' active' : ''}`}
+            onClick={() => {
+              setSettingsTab('cli');
+              setValidationError(null);
+            }}
+          >
+            <Terminal size={14} />
+            <span>命令行 CLI</span>
           </button>
         </div>
 
@@ -642,6 +705,99 @@ export function AiSettingsModal() {
                     if (e.key === 'Enter') void handleSave();
                   }}
                 />
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'cli' && (
+            <div className="settings-section">
+              <div className="settings-section-title">
+                <Terminal size={14} style={{ color: 'var(--accent)' }} />
+                <span>AI Agent 命令行集成（todograph.exe）</span>
+              </div>
+              <div className="form-hint">
+                todograph.exe 与桌面端自动共享同一数据目录；桌面端运行时通过本地命名管道实时同步修改，关闭时自动切换为加锁的离线模式。无需安装 Node.js。
+              </div>
+
+              <div className="backup-status-card">
+                <div className="backup-status-info">
+                  <div className="backup-status-line">
+                    <strong>实时控制通道：</strong>
+                    <span>
+                      {cliLoading
+                        ? '检测中...'
+                        : cliInfo?.channelActive
+                          ? '已就绪'
+                          : '未启动（仍可使用离线模式）'}
+                    </span>
+                  </div>
+                  <div
+                    className="backup-status-path"
+                    title={cliInfo?.dataDir ?? storageConfig?.dataDir}
+                  >
+                    数据目录：{cliInfo?.dataDir ?? storageConfig?.dataDir ?? '未初始化'}
+                  </div>
+                  {cliInfo?.runtimeFile && (
+                    <div className="backup-status-path" title={cliInfo.runtimeFile}>
+                      运行时描述文件：{cliInfo.runtimeFile}
+                    </div>
+                  )}
+                </div>
+                <span className="major-ratio-badge">
+                  {cliInfo?.appVersion ? `v${cliInfo.appVersion}` : 'CLI'}
+                </span>
+              </div>
+
+              <div className="form-field">
+                <label className="form-label">
+                  示例命令（AI Agent 可加 --json 获取结构化输出）
+                </label>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {(cliInfo?.commands?.length ? cliInfo.commands : CLI_FALLBACK_COMMANDS).map(
+                    (command) => (
+                      <div
+                        key={command}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          border: '1px solid var(--border-subtle)',
+                          background: 'var(--bg-surface)',
+                          borderRadius: 9,
+                          padding: '6px 8px'
+                        }}
+                      >
+                        <code
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            overflowX: 'auto',
+                            whiteSpace: 'nowrap',
+                            fontSize: 11.5,
+                            color: 'var(--text-primary)',
+                            fontFamily:
+                              'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+                          }}
+                        >
+                          {command}
+                        </code>
+                        <button
+                          type="button"
+                          className="node-chip"
+                          onClick={() => void handleCopyCliCommand(command)}
+                          title="复制命令"
+                        >
+                          <Copy size={12} />
+                          <span>复制</span>
+                        </button>
+                      </div>
+                    )
+                  )}
+                </div>
+              </div>
+
+              <div className="form-hint">
+                安全提示：删除命令默认只返回预览，必须追加 --confirm 才会执行；写入前会自动保存快照，可用 todograph.exe undo --json 回滚。建议写入时配合 --if-rev 做乐观并发校验。
               </div>
             </div>
           )}

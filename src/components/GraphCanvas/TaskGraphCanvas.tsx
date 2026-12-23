@@ -41,6 +41,9 @@ function TaskGraphCanvasInner() {
   const autoLayoutActiveBoard = useAppStore((s) => s.autoLayoutActiveBoard);
   const addMajorTask = useAppStore((s) => s.addMajorTask);
   const requestFocusMajorTask = useAppStore((s) => s.requestFocusMajorTask);
+  const copySelectedMajorTasks = useAppStore((s) => s.copySelectedMajorTasks);
+  const pasteCopiedMajorTasks = useAppStore((s) => s.pasteCopiedMajorTasks);
+  const showNotice = useAppStore((s) => s.showNotice);
   const isIdeaPoolOpen = useAppStore((s) => s.isIdeaPoolOpen);
   const setIdeaPoolOpen = useAppStore((s) => s.setIdeaPoolOpen);
   const ideaCount = (workspace.ideas ?? []).length;
@@ -216,6 +219,64 @@ function TaskGraphCanvasInner() {
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [contextMenu, closeContextMenu]);
+
+  // Canvas-level Ctrl/Cmd+C / Ctrl/Cmd+V copy-paste of selected major task branches.
+  // Native text editing in focused inputs/textareas must never be intercepted.
+  useEffect(() => {
+    const handleClipboardShortcut = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+      if (key !== 'c' && key !== 'v') return;
+
+      const storeState = useAppStore.getState();
+      if (
+        storeState.isAiSettingsOpen ||
+        storeState.isArchivedBoardsOpen ||
+        storeState.copyDialog !== null ||
+        storeState.pendingDelete !== null ||
+        storeState.aiPreview !== null
+      ) {
+        return;
+      }
+
+      const active = document.activeElement as HTMLElement | null;
+      if (active) {
+        const tag = active.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || active.isContentEditable) {
+          return;
+        }
+      }
+
+      if (key === 'c') {
+        const selectionText = window.getSelection?.()?.toString() ?? '';
+        if (selectionText.length > 0) return;
+
+        const selectedIds = rf
+          .getNodes()
+          .filter((node) => node.selected && node.type === 'majorTask')
+          .map((node) => node.id);
+        if (selectedIds.length === 0) return;
+        const copied = copySelectedMajorTasks(selectedIds);
+        if (copied > 0) {
+          event.preventDefault();
+          showNotice(
+            'info',
+            `已复制 ${copied} 个大任务，切换到目标看板后按 Ctrl+V 粘贴。`
+          );
+        }
+        return;
+      }
+
+      const pasted = pasteCopiedMajorTasks();
+      if (pasted.length > 0) {
+        event.preventDefault();
+        showNotice('success', `已粘贴 ${pasted.length} 个大任务。`);
+      }
+    };
+
+    window.addEventListener('keydown', handleClipboardShortcut);
+    return () => window.removeEventListener('keydown', handleClipboardShortcut);
+  }, [rf, copySelectedMajorTasks, pasteCopiedMajorTasks, showNotice]);
 
   // Smoothly focus a major task branch ONLY when a brand-new focusRequest arrives
   useEffect(() => {

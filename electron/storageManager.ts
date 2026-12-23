@@ -13,6 +13,7 @@ import {
 } from '../src/domain/types';
 import { validateWorkspaceData } from '../src/domain/validation';
 import { atomicWriteJson, LocalStorageService } from './storage';
+import { withWorkspaceLock, WorkspaceLockTimeoutError } from './workspaceLock';
 
 interface PersistedAppConfig {
   schemaVersion: 1;
@@ -149,7 +150,18 @@ export class StorageManager {
     return elapsedMs >= this.appConfig.backup.intervalMinutes * 60_000;
   }
 
-  async updateConfig(request: UpdateStorageConfigRequest): Promise<UpdateStorageConfigResult> {
+  async updateConfig(
+    request: UpdateStorageConfigRequest,
+    options: {
+      onRuntimeDataDirChanged?: () => void | Promise<void>;
+      /**
+       * When false, the caller already holds the target workspace lock (for
+       * example the desktop session lock during a data-directory switch).
+       * Defaults to true so standalone callers remain protected.
+       */
+      lockTarget?: boolean;
+    } = {}
+  ): Promise<UpdateStorageConfigResult> {
     const rawDir = request.dataDir.trim();
     const targetDataDir = rawDir ? resolve(rawDir) : resolve(this.configRoot);
     const rawBackupDir = request.backup.backupDir.trim();
@@ -179,74 +191,116 @@ export class StorageManager {
     const pathChanged =
       normalizePathForCompare(targetDataDir) !== normalizePathForCompare(currentDataDir);
 
-    let migrated: 'unchanged' | 'migrated' | 'loaded_existing' = 'unchanged';
-    let loadedWorkspace;
-    let loadedAiSettings;
+    const applyUpdate = async (): Promise<UpdateStorageConfigResult> => {
+      let migrated: 'unchanged' | 'migrated' | 'loaded_existing' = 'unchanged';
+      let loadedWorkspace;
+      let loadedRevision: string | undefined;
+      let loadedAiSettings;
+      let nextService: LocalStorageService | null = null;
 
-    if (pathChanged) {
-      const targetService = new LocalStorageService(targetDataDir);
-      let hasValidTargetWorkspace = false;
+      if (pathChanged) {
+        const targetService = new LocalStorageService(targetDataDir);
+        let hasValidTargetWorkspace = false;
 
-      try {
-        const targetRaw = await fs.readFile(targetService.getWorkspaceFilePath(), 'utf-8');
-        const validated = validateWorkspaceData(JSON.parse(targetRaw));
-        if (validated.ok) {
-          hasValidTargetWorkspace = true;
-          loadedWorkspace = validated.data;
+        try {
+          const targetRaw = await fs.readFile(targetService.getWorkspaceFilePath(), 'utf-8');
+          const validated = validateWorkspaceData(JSON.parse(targetRaw));
+          if (validated.ok) {
+            hasValidTargetWorkspace = true;
+          }
+        } catch {
+          // Target does not yet have a valid workspace.json
         }
-      } catch {
-        // Target does not yet have a valid workspace.json
-      }
 
-      const currentAi = await this.activeService.loadAiSettings();
+        const currentAi = await this.activeService.loadAiSettings();
 
-      if (hasValidTargetWorkspace) {
-        migrated = 'loaded_existing';
-        const targetAi = await targetService.loadAiSettings();
-        if (!targetAi.baseUrl && !targetAi.model && (currentAi.baseUrl || currentAi.model)) {
-          await targetService.saveAiSettings(currentAi);
-          loadedAiSettings = currentAi;
+        if (hasValidTargetWorkspace) {
+          migrated = 'loaded_existing';
+          const targetLoaded = await targetService.loadWorkspace();
+          loadedWorkspace = targetLoaded.workspace;
+          loadedRevision = targetLoaded.revision;
+          const targetAi = await targetService.loadAiSettings();
+          if (!targetAi.baseUrl && !targetAi.model && (currentAi.baseUrl || currentAi.model)) {
+            await targetService.saveAiSettings(currentAi);
+            loadedAiSettings = currentAi;
+          } else {
+            loadedAiSettings = targetAi;
+          }
         } else {
-          loadedAiSettings = targetAi;
+          const currentLoaded = await this.activeService.loadWorkspace();
+          const saved = await targetService.saveWorkspace(currentLoaded.workspace);
+          migrated = 'migrated';
+          loadedWorkspace = currentLoaded.workspace;
+          loadedRevision = saved.ok ? saved.revision : currentLoaded.revision;
+          if (currentAi.baseUrl || currentAi.apiKey || currentAi.model) {
+            await targetService.saveAiSettings(currentAi);
+          }
+          loadedAiSettings = currentAi;
         }
-      } else {
-        const currentLoaded = await this.activeService.loadWorkspace();
-        await targetService.saveWorkspace(currentLoaded.workspace);
-        if (currentAi.baseUrl || currentAi.apiKey || currentAi.model) {
-          await targetService.saveAiSettings(currentAi);
-        }
-        migrated = 'migrated';
-        loadedWorkspace = currentLoaded.workspace;
-        loadedAiSettings = currentAi;
+
+        nextService = targetService;
       }
 
-      this.activeService = targetService;
+      const isDefaultDir =
+        normalizePathForCompare(targetDataDir) === normalizePathForCompare(this.configRoot);
+
+      const nextAppConfig: PersistedAppConfig = {
+        schemaVersion: 1,
+        dataDir: isDefaultDir ? '' : targetDataDir,
+        backup: {
+          ...this.appConfig.backup,
+          enabled: Boolean(request.backup.enabled),
+          intervalMinutes: clampBackupIntervalMinutes(request.backup.intervalMinutes),
+          backupDir: targetBackupDir,
+          maxBackups: clampMaxBackups(request.backup.maxBackups)
+        }
+      };
+
+      // Persist the config before adopting the new service/config in memory so
+      // a failed write leaves the running session consistent with disk.
+      await atomicWriteJson(this.configFilePath, nextAppConfig);
+      this.appConfig = nextAppConfig;
+      if (nextService) {
+        this.activeService = nextService;
+      }
+
+      if (pathChanged && options.onRuntimeDataDirChanged) {
+        try {
+          await options.onRuntimeDataDirChanged();
+        } catch (error) {
+          console.error('Failed to update control runtime descriptor:', error);
+        }
+      }
+
+      return {
+        ok: true,
+        config: this.getConfig(),
+        migrated,
+        workspace: loadedWorkspace,
+        revision: loadedRevision,
+        aiSettings: loadedAiSettings
+      };
+    };
+
+    if (!pathChanged || options.lockTarget === false) {
+      return applyUpdate();
     }
 
-    const isDefaultDir =
-      normalizePathForCompare(targetDataDir) === normalizePathForCompare(this.configRoot);
-
-    this.appConfig = {
-      schemaVersion: 1,
-      dataDir: isDefaultDir ? '' : targetDataDir,
-      backup: {
-        ...this.appConfig.backup,
-        enabled: Boolean(request.backup.enabled),
-        intervalMinutes: clampBackupIntervalMinutes(request.backup.intervalMinutes),
-        backupDir: targetBackupDir,
-        maxBackups: clampMaxBackups(request.backup.maxBackups)
+    try {
+      return await withWorkspaceLock(
+        join(targetDataDir, 'workspace.lock'),
+        { operation: 'desktop-storage-switch' },
+        applyUpdate
+      );
+    } catch (error) {
+      if (error instanceof WorkspaceLockTimeoutError) {
+        return {
+          ok: false,
+          error: '目标数据目录正在被其他进程（如 CLI）写入，请稍后重试。'
+        };
       }
-    };
-
-    await atomicWriteJson(this.configFilePath, this.appConfig);
-
-    return {
-      ok: true,
-      config: this.getConfig(),
-      migrated,
-      workspace: loadedWorkspace,
-      aiSettings: loadedAiSettings
-    };
+      throw error;
+    }
   }
 
   async runAutoBackup(now: Date = new Date()): Promise<RunBackupNowResult> {

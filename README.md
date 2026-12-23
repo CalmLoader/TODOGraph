@@ -74,9 +74,10 @@ pnpm preview
 pnpm package:win
 ```
 
-打包完成后会在 `dist/` 目录生成两个可直接使用的程序：
-- `dist/TODOGraph-1.0.1-portable.exe`：单文件绿色便携版，可复制到任意目录双击直接运行，无需安装。
+打包完成后会在 `dist/` 目录生成可直接使用的程序：
+- `dist/TODOGraph-1.0.2-portable.exe`：单文件绿色便携版，可复制到任意目录双击直接运行，无需安装。
 - `dist/win-unpacked/TODOGraph.exe`：免解压目录版，启动速度更快。
+- `dist/todograph.exe`：免安装 Node.js 的独立命令行工具，供脚本与 AI Agent 读写任务数据，详见 [CLI 使用指南](docs/cli-agent-guide.md)。
 
 > **Windows 终端小提示**：如果你是在某些 Electron 内置终端（如部分 IDE/Agent 终端）中启动，环境变量中可能存在 `ELECTRON_RUN_AS_NODE=1`，导致 Electron 窗口不弹出。在 PowerShell 中先执行一次清空后再启动即可：
 >

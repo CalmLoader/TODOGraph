@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Loader2,
   Pencil,
   Plus,
@@ -29,6 +30,7 @@ export function MajorTaskNode({ data }: NodeProps<MajorFlowNode>) {
   const setHoveredMajorTaskId = useAppStore((s) => s.setHoveredMajorTaskId);
   const renameMajorTask = useAppStore((s) => s.renameMajorTask);
   const requestDeleteMajorTask = useAppStore((s) => s.requestDeleteMajorTask);
+  const openCopyMajorTasksDialog = useAppStore((s) => s.openCopyMajorTasksDialog);
   const toggleMajorTaskCompleted = useAppStore((s) => s.toggleMajorTaskCompleted);
   const toggleMajorTaskCollapsed = useAppStore((s) => s.toggleMajorTaskCollapsed);
   const addSubtask = useAppStore((s) => s.addSubtask);
@@ -227,6 +229,16 @@ export function MajorTaskNode({ data }: NodeProps<MajorFlowNode>) {
               {majorTask.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
             </button>
           )}
+
+          <button
+            type="button"
+            className="node-mini-icon"
+            onClick={() => openCopyMajorTasksDialog([majorTask.id])}
+            title="复制大任务及其小任务到当前/其他/新看板"
+            aria-label="复制大任务"
+          >
+            <Copy size={13} />
+          </button>
 
           <button
             type="button"

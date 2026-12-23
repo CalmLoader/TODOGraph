@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   Check,
+  Copy,
   Download,
   FolderPlus,
   Lightbulb,
@@ -34,6 +35,7 @@ export function BoardSwitcher() {
   const renameBoard = useAppStore((s) => s.renameBoard);
   const requestDeleteBoard = useAppStore((s) => s.requestDeleteBoard);
   const archiveBoard = useAppStore((s) => s.archiveBoard);
+  const openCopyBoardDialog = useAppStore((s) => s.openCopyBoardDialog);
   const openArchivedBoards = useAppStore((s) => s.openArchivedBoards);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const setPinMode = useAppStore((s) => s.setPinMode);
@@ -245,6 +247,17 @@ export function BoardSwitcher() {
                 >
                   <Archive size={14} />
                   <span>归档当前看板</span>
+                </button>
+                <button
+                  type="button"
+                  className="dropdown-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    openCopyBoardDialog(activeBoard.id);
+                  }}
+                >
+                  <Copy size={14} />
+                  <span>复制看板</span>
                 </button>
                 <button
                   type="button"

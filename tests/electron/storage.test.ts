@@ -107,4 +107,106 @@ describe('LocalStorageService', () => {
     const after = await service.loadWorkspace();
     expect(after.workspace).toEqual(workspace);
   });
+
+  it('returns deterministic revisions on load/save and rejects stale base revisions without overwriting newer data', async () => {
+    const dir = await makeTempDir();
+    const service = new LocalStorageService(dir);
+
+    const initial = await service.loadWorkspace();
+    expect(initial.revision).toMatch(/^[0-9a-f]{16}$/);
+
+    const changed = { ...initial.workspace, theme: 'light' as const };
+    const saved = await service.saveWorkspace(changed, { baseRevision: initial.revision });
+    expect(saved.ok).toBe(true);
+    if (!saved.ok) return;
+    expect(saved.revision).not.toBe(initial.revision);
+
+    const reloaded = await service.loadWorkspace();
+    expect(reloaded.revision).toBe(saved.revision);
+    expect(reloaded.workspace.theme).toBe('light');
+
+    const staleWorkspace = { ...initial.workspace, theme: 'dark' as const };
+    const stale = await service.saveWorkspace(staleWorkspace, {
+      baseRevision: initial.revision
+    });
+    expect(stale.ok).toBe(false);
+    if (!stale.ok && stale.conflict === true) {
+      expect(stale.latestRevision).toBe(saved.revision);
+      expect(stale.latestWorkspace.theme).toBe('light');
+    } else {
+      throw new Error('Expected a conflict for a stale base revision');
+    }
+
+    const after = await service.loadWorkspace();
+    expect(after.workspace.theme).toBe('light');
+    expect(after.revision).toBe(saved.revision);
+  });
+
+  it('serializes concurrent queued saves and lets only the first base revision commit', async () => {
+    const dir = await makeTempDir();
+    const service = new LocalStorageService(dir);
+    const initial = await service.loadWorkspace();
+
+    const [first, second] = await Promise.all([
+      service.saveWorkspace(
+        { ...initial.workspace, theme: 'light' as const },
+        { baseRevision: initial.revision }
+      ),
+      service.saveWorkspace(
+        { ...initial.workspace, theme: 'dark' as const },
+        { baseRevision: initial.revision }
+      )
+    ]);
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(false);
+    if (!second.ok) {
+      expect(second.conflict).toBe(true);
+      if (second.conflict === true) {
+        expect(second.latestWorkspace.theme).toBe('light');
+        expect(first.ok && second.latestRevision === first.revision).toBe(true);
+      }
+    }
+
+    const after = await service.loadWorkspace();
+    expect(after.workspace.theme).toBe('light');
+    expect(after.revision).toBe(first.ok ? first.revision : '');
+  });
+
+  it('revision-checks unconditional internal saves only when a baseRevision is supplied', async () => {
+    const dir = await makeTempDir();
+    const service = new LocalStorageService(dir);
+    const initial = await service.loadWorkspace();
+
+    const internal = await service.saveWorkspace({ ...initial.workspace, theme: 'light' });
+    expect(internal.ok).toBe(true);
+    if (!internal.ok) return;
+    expect(internal.revision).not.toBe(initial.revision);
+
+    const compatible = await service.saveWorkspace(
+      { ...initial.workspace, theme: 'dark' },
+      { baseRevision: internal.revision }
+    );
+    expect(compatible.ok).toBe(true);
+  });
+
+  it('returns the new revision after importing a backup', async () => {
+    const dir = await makeTempDir();
+    const service = new LocalStorageService(dir);
+    const { workspace } = await service.loadWorkspace();
+    const exportPath = join(dir, 'backup-import.json');
+    await service.exportBackupToFile(exportPath, {
+      ...workspace,
+      boards: [{ ...workspace.boards[0], name: 'Imported Board' }]
+    });
+
+    const imported = await service.importBackupFromFile(exportPath);
+    expect(imported.ok).toBe(true);
+    if (imported.ok) {
+      expect(imported.revision).toMatch(/^[0-9a-f]{16}$/);
+      const loaded = await service.loadWorkspace();
+      expect(loaded.revision).toBe(imported.revision);
+      expect(loaded.workspace.boards[0].name).toBe('Imported Board');
+    }
+  });
 });

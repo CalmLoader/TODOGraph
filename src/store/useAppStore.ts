@@ -1,17 +1,25 @@
 import { create } from 'zustand';
 import {
-  autoLayoutMajorTasks,
-  computeNewMajorTaskPosition,
   computeNewSubtaskPosition,
-  layoutInsertedMajorTasks,
-  restackBranchSubtasks
+  layoutInsertedMajorTasks
 } from '../domain/layout';
 import {
-  clampSubtaskCardWidth,
+  copyBoard as copyBoardDomain,
+  copyMajorTaskSnapshotToBoard,
+  copyMajorTasksToBoard as copyMajorTasksToBoardDomain,
+  generateEntityId
+} from '../domain/copy';
+import {
+  getActiveBoard,
+  getActiveBoards,
+  getArchivedBoards,
+  type OperationResult
+} from '../domain/operations';
+import * as ops from '../domain/operations';
+import {
   pickNextMajorTaskColor,
   type AiSettings,
   type Board,
-  type IdeaItem,
   type MajorTask,
   type PinMode,
   type Point,
@@ -19,9 +27,16 @@ import {
   type ThemeMode,
   type TodographApi,
   type UpdateStorageConfigRequest,
-  type WorkspaceData
+  type WorkspaceData,
+  type WorkspaceSaveResult
 } from '../domain/types';
 import { createStarterWorkspace } from '../domain/validation';
+
+export { getActiveBoard, getActiveBoards, getArchivedBoards } from '../domain/operations';
+
+function generateId(prefix: string): string {
+  return generateEntityId(prefix);
+}
 
 export interface PreviewSubtaskItem {
   id: string;
@@ -82,10 +97,32 @@ export type PendingDeleteState =
       archived: boolean;
     };
 
-export type SettingsTab = 'display' | 'storage' | 'ai';
+export type SettingsTab = 'display' | 'storage' | 'ai' | 'cli';
+
+export interface CopiedMajorTasksClipboard {
+  sourceBoardId: string;
+  majorTasks: MajorTask[];
+  copiedAt: string;
+}
+
+export type CopyDialogState =
+  | { mode: 'major'; sourceBoardId: string; majorTaskIds: string[] }
+  | { mode: 'board'; sourceBoardId: string };
+
+export type CopyActionResult =
+  | {
+      ok: true;
+      targetBoardId: string;
+      createdBoardId?: string;
+      copiedCount: number;
+      boardName: string;
+    }
+  | { ok: false; error: string };
 
 export interface AppStoreState {
   workspace: WorkspaceData;
+  /** Latest server-confirmed workspace revision; used as baseRevision on save. */
+  revision: string;
   hydrated: boolean;
   aiSettings: AiSettings;
   storageConfig: StorageConfig | null;
@@ -102,9 +139,41 @@ export interface AppStoreState {
   aiPreview: AiPreviewState | null;
   pendingDelete: PendingDeleteState | null;
   notice: AppNotice | null;
+  copiedMajorTasks: CopiedMajorTasksClipboard | null;
+  copyDialog: CopyDialogState | null;
 
   hydrate: () => Promise<void>;
   flushSave: () => Promise<void>;
+  /** Replaces local state with a newer workspace pushed by the Electron host. */
+  syncExternalWorkspace: (update: {
+    workspace: WorkspaceData;
+    revision: string;
+    source?: string;
+    op?: string;
+  }) => void;
+
+  copyMajorTasksToBoard: (
+    sourceBoardId: string,
+    majorTaskIds: string[],
+    options: { targetBoardId?: string; newBoardName?: string; keepStatus?: boolean }
+  ) => CopyActionResult;
+  copyBoard: (
+    sourceBoardId: string,
+    options: {
+      mode: 'new-board' | 'merge-into';
+      newBoardName?: string;
+      targetBoardId?: string;
+      keepStatus?: boolean;
+    }
+  ) => CopyActionResult;
+  copySelectedMajorTasks: (majorTaskIds: string[]) => number;
+  pasteCopiedMajorTasks: (options?: {
+    targetBoardId?: string;
+    keepStatus?: boolean;
+  }) => string[];
+  openCopyMajorTasksDialog: (majorTaskIds: string[]) => void;
+  openCopyBoardDialog: (boardId?: string) => void;
+  closeCopyDialog: () => void;
 
   createBoard: (name: string) => void;
   switchBoard: (boardId: string) => void;
@@ -188,30 +257,6 @@ export interface AppStoreState {
   dismissNotice: () => void;
 }
 
-function generateId(prefix: string): string {
-  const rand =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().slice(0, 8)
-      : Math.random().toString(36).slice(2, 10);
-  return `${prefix}-${Date.now().toString(36)}-${rand}`;
-}
-
-export function getActiveBoards(workspace: WorkspaceData): Board[] {
-  const active = workspace.boards.filter((b) => !b.archived);
-  return active.length > 0 ? active : workspace.boards.slice(0, 1);
-}
-
-export function getArchivedBoards(workspace: WorkspaceData): Board[] {
-  return workspace.boards
-    .filter((b) => Boolean(b.archived))
-    .sort((a, b) => (b.archivedAt ?? b.updatedAt).localeCompare(a.archivedAt ?? a.updatedAt));
-}
-
-export function getActiveBoard(workspace: WorkspaceData): Board {
-  const activeBoards = getActiveBoards(workspace);
-  return activeBoards.find((b) => b.id === workspace.activeBoardId) ?? activeBoards[0];
-}
-
 export function createAppStore(
   getApi: () => TodographApi | undefined = () =>
     (globalThis as { todographApi?: TodographApi }).todographApi,
@@ -219,35 +264,143 @@ export function createAppStore(
 ) {
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingWorkspace: WorkspaceData | null = null;
+  let saveInFlight: Promise<void> | null = null;
+  let syncEpoch = 0;
   let noticeSeq = 1;
   let focusSeq = 1;
 
-  const persistNow = async (data: WorkspaceData): Promise<void> => {
-    const api = getApi();
-    if (!api) return;
-    await api.workspace.save(data);
-  };
-
-  const scheduleSave = (data: WorkspaceData): void => {
-    pendingWorkspace = data;
-    if (saveTimer) {
-      clearTimeout(saveTimer);
-    }
-    if (debounceMs <= 0) {
-      const toSave = pendingWorkspace;
-      pendingWorkspace = null;
-      if (toSave) void persistNow(toSave);
-      return;
-    }
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      const toSave = pendingWorkspace;
-      pendingWorkspace = null;
-      if (toSave) void persistNow(toSave);
-    }, debounceMs);
-  };
-
   return create<AppStoreState>((set, get) => {
+    /**
+     * Cancels any pending debounced save and invalidates in-flight save
+     * results. Must be called before adopting a server workspace/revision via
+     * hydrate, import, storage switch, conflict sync or external update.
+     */
+    const cancelPendingSave = (): void => {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      pendingWorkspace = null;
+      syncEpoch += 1;
+    };
+
+    const adoptServerWorkspace = (
+      workspace: WorkspaceData,
+      revision: string,
+      extra?: Partial<AppStoreState>
+    ): void => {
+      cancelPendingSave();
+      set({ workspace, revision, ...extra });
+    };
+
+    /**
+     * Serialized, revision-checked persistence. Pending workspaces are drained
+     * one at a time; each save uses the latest confirmed revision as its
+     * baseRevision so queued local edits follow successful commits.
+     */
+    const performSave = async (): Promise<void> => {
+      if (saveInFlight) {
+        await saveInFlight;
+        if (pendingWorkspace && !saveTimer) {
+          await performSave();
+        }
+        return;
+      }
+      const api = getApi();
+      if (!api) {
+        pendingWorkspace = null;
+        return;
+      }
+
+      const run = (async () => {
+        while (pendingWorkspace) {
+          const toSave = pendingWorkspace;
+          pendingWorkspace = null;
+          const epoch = syncEpoch;
+          const baseRevision = get().revision;
+          let result: WorkspaceSaveResult;
+          try {
+            result = await api.workspace.save({ workspace: toSave, baseRevision });
+          } catch (error) {
+            if (epoch !== syncEpoch) break;
+            get().showNotice(
+              'error',
+              `保存本地数据失败：${error instanceof Error ? error.message : String(error)}`
+            );
+            break;
+          }
+
+          if (epoch !== syncEpoch) {
+            // An external workspace sync/load superseded this in-flight save;
+            // ignore its stale outcome so it cannot clobber the newer revision
+            // or discard edits started on top of the synced state.
+            continue;
+          }
+
+          if (result.ok) {
+            set({ revision: result.revision });
+            continue;
+          }
+
+          if (result.conflict) {
+            cancelPendingSave();
+            set({
+              workspace: result.latestWorkspace,
+              revision: result.latestRevision,
+              hoveredMajorTaskId: null,
+              focusRequest: null,
+              pendingDelete: null,
+              copyDialog: null,
+              fitViewSeq: get().fitViewSeq + 1
+            });
+            get().showNotice(
+              'warning',
+              '检测到数据已被其他窗口或 CLI 更新，已同步最新内容（过期的本地修改未写入）。'
+            );
+            break;
+          }
+
+          get().showNotice('error', `保存本地数据失败：${result.error}`);
+          break;
+        }
+      })();
+
+      saveInFlight = run;
+      try {
+        await run;
+      } finally {
+        if (saveInFlight === run) {
+          saveInFlight = null;
+        }
+      }
+    };
+
+    const scheduleSave = (data: WorkspaceData): void => {
+      pendingWorkspace = data;
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      if (debounceMs <= 0) {
+        void performSave();
+        return;
+      }
+      saveTimer = setTimeout(() => {
+        saveTimer = null;
+        void performSave();
+      }, debounceMs);
+    };
+
+    const applyResult = <T>(
+      result: OperationResult<T>,
+      extra?: Partial<AppStoreState>
+    ): T | null => {
+      if (!result.ok) return null;
+      set({ workspace: result.workspace, ...extra });
+      scheduleSave(result.workspace);
+      return result.data;
+    };
+
     const mutateWorkspace = (
       updater: (ws: WorkspaceData) => WorkspaceData,
       extra?: Partial<AppStoreState>
@@ -275,6 +428,7 @@ export function createAppStore(
 
     return {
       workspace: createStarterWorkspace(),
+      revision: '',
       hydrated: false,
       aiSettings: { baseUrl: '', apiKey: '', model: '' },
       storageConfig: null,
@@ -291,6 +445,8 @@ export function createAppStore(
       aiPreview: null,
       pendingDelete: null,
       notice: null,
+      copiedMajorTasks: null,
+      copyDialog: null,
 
       hydrate: async () => {
         const api = getApi();
@@ -306,12 +462,15 @@ export function createAppStore(
             api.storage?.getConfig ? api.storage.getConfig() : Promise.resolve(null)
           ]);
 
-          set({
-            workspace: loadResult.workspace,
+          adoptServerWorkspace(loadResult.workspace, loadResult.revision ?? '', {
             aiSettings,
             pinMode,
             storageConfig,
             hydrated: true,
+            hoveredMajorTaskId: null,
+            focusRequest: null,
+            pendingDelete: null,
+            copyDialog: null,
             fitViewSeq: get().fitViewSeq + 1
           });
 
@@ -335,82 +494,185 @@ export function createAppStore(
           clearTimeout(saveTimer);
           saveTimer = null;
         }
-        const toSave = pendingWorkspace;
-        pendingWorkspace = null;
-        if (toSave) {
-          await persistNow(toSave);
+        await performSave();
+      },
+
+      syncExternalWorkspace: (update) => {
+        const hadPendingLocal =
+          pendingWorkspace !== null || saveTimer !== null || saveInFlight !== null;
+        adoptServerWorkspace(update.workspace, update.revision, {
+          hoveredMajorTaskId: null,
+          focusRequest: null,
+          pendingDelete: null,
+          copyDialog: null,
+          fitViewSeq: get().fitViewSeq + 1
+        });
+        if (hadPendingLocal) {
+          get().showNotice(
+            'warning',
+            '已同步最新数据；尚未保存的本地修改已被最新的外部数据覆盖。'
+          );
+        } else if (update.op === 'undo' || update.op === 'snapshot.restore') {
+          get().showNotice(
+            'warning',
+            'CLI 已回滚或恢复工作区，画布已同步为该版本。如需回到之前的状态，可在快照中恢复。'
+          );
         }
       },
 
-      createBoard: (name: string) => {
-        const cleaned = name.trim();
-        if (!cleaned) return;
-        const now = new Date().toISOString();
-        const newBoard: Board = {
-          id: generateId('board'),
-          name: cleaned,
-          createdAt: now,
-          updatedAt: now,
-          archived: false,
-          archivedAt: null,
-          majorTasks: []
+      copyMajorTasksToBoard: (sourceBoardId, majorTaskIds, options) => {
+        const activeBefore = get().workspace.activeBoardId;
+        const result = copyMajorTasksToBoardDomain(get().workspace, {
+          sourceBoardId,
+          majorTaskIds,
+          targetBoardId: options.targetBoardId,
+          newBoardName: options.newBoardName,
+          keepStatus: options.keepStatus
+        });
+        if (!result.ok) {
+          return { ok: false, error: result.message };
+        }
+        const visibleBoardChanged =
+          result.data.createdBoardId !== undefined || result.data.targetBoardId === activeBefore;
+        set({
+          workspace: result.workspace,
+          hoveredMajorTaskId: null,
+          ...(visibleBoardChanged ? { fitViewSeq: get().fitViewSeq + 1 } : {})
+        });
+        scheduleSave(result.workspace);
+        return {
+          ok: true,
+          targetBoardId: result.data.targetBoardId,
+          createdBoardId: result.data.createdBoardId,
+          copiedCount: result.data.copiedMajorTaskIds.length,
+          boardName: result.data.boardName
         };
-        mutateWorkspace(
-          (ws) => ({
-            ...ws,
-            activeBoardId: newBoard.id,
-            boards: [...ws.boards, newBoard]
-          }),
-          { hoveredMajorTaskId: null, fitViewSeq: get().fitViewSeq + 1 }
+      },
+
+      copyBoard: (sourceBoardId, options) => {
+        const activeBefore = get().workspace.activeBoardId;
+        const result = copyBoardDomain(get().workspace, {
+          sourceBoardId,
+          mode: options.mode,
+          newBoardName: options.newBoardName,
+          targetBoardId: options.targetBoardId,
+          keepStatus: options.keepStatus
+        });
+        if (!result.ok) {
+          return { ok: false, error: result.message };
+        }
+        const visibleBoardChanged =
+          result.data.createdBoardId !== undefined || result.data.boardId === activeBefore;
+        set({
+          workspace: result.workspace,
+          hoveredMajorTaskId: null,
+          focusRequest: null,
+          ...(visibleBoardChanged ? { fitViewSeq: get().fitViewSeq + 1 } : {})
+        });
+        scheduleSave(result.workspace);
+        return {
+          ok: true,
+          targetBoardId: result.data.boardId,
+          createdBoardId: result.data.createdBoardId,
+          copiedCount: result.data.copiedMajorTaskIds.length,
+          boardName: result.data.boardName
+        };
+      },
+
+      copySelectedMajorTasks: (majorTaskIds) => {
+        const board = getActiveBoard(get().workspace);
+        const selected: MajorTask[] = [];
+        const seen = new Set<string>();
+        for (const id of majorTaskIds) {
+          if (seen.has(id)) continue;
+          const task = board.majorTasks.find((item) => item.id === id);
+          if (!task) continue;
+          seen.add(id);
+          selected.push(JSON.parse(JSON.stringify(task)) as MajorTask);
+        }
+        if (selected.length === 0) return 0;
+        set({
+          copiedMajorTasks: {
+            sourceBoardId: board.id,
+            majorTasks: selected,
+            copiedAt: new Date().toISOString()
+          }
+        });
+        return selected.length;
+      },
+
+      pasteCopiedMajorTasks: (options) => {
+        const clipboard = get().copiedMajorTasks;
+        if (!clipboard) return [];
+        const workspace = get().workspace;
+        const targetBoardId = options?.targetBoardId ?? getActiveBoard(workspace).id;
+        const result = copyMajorTaskSnapshotToBoard(workspace, {
+          majorTasks: clipboard.majorTasks,
+          targetBoardId,
+          keepStatus: options?.keepStatus ?? false
+        });
+        if (!result.ok) {
+          get().showNotice('error', result.message);
+          return [];
+        }
+        set({
+          workspace: result.workspace,
+          hoveredMajorTaskId: null,
+          fitViewSeq: get().fitViewSeq + 1
+        });
+        scheduleSave(result.workspace);
+        return result.data.copiedMajorTaskIds;
+      },
+
+      openCopyMajorTasksDialog: (majorTaskIds) => {
+        const board = getActiveBoard(get().workspace);
+        const valid = Array.from(new Set(majorTaskIds)).filter((id) =>
+          board.majorTasks.some((task) => task.id === id)
         );
+        if (valid.length === 0) return;
+        set({
+          copyDialog: { mode: 'major', sourceBoardId: board.id, majorTaskIds: valid }
+        });
+      },
+
+      openCopyBoardDialog: (boardId) => {
+        const workspace = get().workspace;
+        const board = boardId
+          ? workspace.boards.find((item) => item.id === boardId)
+          : getActiveBoard(workspace);
+        if (!board || board.archived) return;
+        set({ copyDialog: { mode: 'board', sourceBoardId: board.id } });
+      },
+
+      closeCopyDialog: () => set({ copyDialog: null }),
+
+      createBoard: (name: string) => {
+        applyResult(ops.createBoard(get().workspace, { name }), {
+          hoveredMajorTaskId: null,
+          fitViewSeq: get().fitViewSeq + 1
+        });
       },
 
       switchBoard: (boardId: string) => {
-        const target = get().workspace.boards.find((b) => b.id === boardId && !b.archived);
-        if (!target || get().workspace.activeBoardId === boardId) return;
-        mutateWorkspace(
-          (ws) => ({
-            ...ws,
-            activeBoardId: boardId
-          }),
-          { hoveredMajorTaskId: null, fitViewSeq: get().fitViewSeq + 1 }
-        );
+        const current = get().workspace;
+        const target = current.boards.find((b) => b.id === boardId && !b.archived);
+        if (!target || current.activeBoardId === boardId) return;
+        applyResult(ops.switchBoard(current, { boardId }), {
+          hoveredMajorTaskId: null,
+          fitViewSeq: get().fitViewSeq + 1
+        });
       },
 
       renameBoard: (boardId: string, name: string) => {
-        const cleaned = name.trim();
-        if (!cleaned) return;
-        const now = new Date().toISOString();
-        mutateWorkspace((ws) => ({
-          ...ws,
-          boards: ws.boards.map((b) =>
-            b.id === boardId ? { ...b, name: cleaned, updatedAt: now } : b
-          )
-        }));
+        applyResult(ops.renameBoard(get().workspace, { boardId, name }));
       },
 
       deleteBoard: (boardId: string) => {
         const current = get().workspace;
-        const target = current.boards.find((b) => b.id === boardId);
-        if (!target) return;
-
-        // Prevent deleting the last remaining active board; archived boards can always be deleted
-        const activeBoards = current.boards.filter((b) => !b.archived);
-        if (!target.archived && activeBoards.length <= 1) return;
-
-        const remaining = current.boards.filter((b) => b.id !== boardId);
-        const remainingActive = remaining.filter((b) => !b.archived);
-        if (remainingActive.length === 0) return;
-
-        const nextActiveId =
-          current.activeBoardId === boardId ? remainingActive[0].id : current.activeBoardId;
-        mutateWorkspace(
-          (ws) => ({
-            ...ws,
-            activeBoardId: nextActiveId,
-            boards: remaining
-          }),
-          current.activeBoardId === boardId
+        const wasActive = current.activeBoardId === boardId;
+        applyResult(
+          ops.deleteBoard(current, { boardId }),
+          wasActive
             ? { hoveredMajorTaskId: null, fitViewSeq: get().fitViewSeq + 1 }
             : undefined
         );
@@ -437,47 +699,17 @@ export function createAppStore(
         const current = get().workspace;
         const target = current.boards.find((b) => b.id === boardId && !b.archived);
         if (!target) return;
-
-        const now = new Date().toISOString();
-        const otherActive = current.boards.filter((b) => b.id !== boardId && !b.archived);
-        let createdReplacement: Board | null = null;
-
-        if (otherActive.length === 0) {
-          createdReplacement = {
-            id: generateId('board'),
-            name: '新看板',
-            createdAt: now,
-            updatedAt: now,
-            archived: false,
-            archivedAt: null,
-            majorTasks: []
-          };
-        }
-
-        const nextActiveId =
-          current.activeBoardId === boardId
-            ? (otherActive[0]?.id ?? createdReplacement!.id)
-            : current.activeBoardId;
-
-        mutateWorkspace(
-          (ws) => {
-            const updatedBoards = ws.boards.map((b) =>
-              b.id === boardId
-                ? { ...b, archived: true, archivedAt: now, updatedAt: now }
-                : b
-            );
-            return {
-              ...ws,
-              activeBoardId: nextActiveId,
-              boards: createdReplacement ? [...updatedBoards, createdReplacement] : updatedBoards
-            };
-          },
-          { hoveredMajorTaskId: null, fitViewSeq: get().fitViewSeq + 1 }
-        );
-
+        const result = ops.archiveBoard(current, { boardId });
+        if (!result.ok) return;
+        set({
+          workspace: result.workspace,
+          hoveredMajorTaskId: null,
+          fitViewSeq: get().fitViewSeq + 1
+        });
+        scheduleSave(result.workspace);
         get().showNotice(
           'success',
-          createdReplacement
+          result.data.replacementBoardId
             ? `已归档看板「${target.name}」，并自动新建空白看板。`
             : `已归档看板「${target.name}」，可随时在「已归档看板」中查看或恢复。`
         );
@@ -487,18 +719,8 @@ export function createAppStore(
         const current = get().workspace;
         const target = current.boards.find((b) => b.id === boardId && b.archived);
         if (!target) return;
-
-        const now = new Date().toISOString();
-        mutateWorkspace(
-          (ws) => ({
-            ...ws,
-            activeBoardId: switchTo ? boardId : ws.activeBoardId,
-            boards: ws.boards.map((b) =>
-              b.id === boardId
-                ? { ...b, archived: false, archivedAt: null, updatedAt: now }
-                : b
-            )
-          }),
+        applyResult(
+          ops.unarchiveBoard(current, { boardId, switchTo }),
           switchTo
             ? {
                 isArchivedBoardsOpen: false,
@@ -507,7 +729,6 @@ export function createAppStore(
               }
             : undefined
         );
-
         get().showNotice('success', `已恢复看板「${target.name}」。`);
       },
 
@@ -515,51 +736,22 @@ export function createAppStore(
       closeArchivedBoards: () => set({ isArchivedBoardsOpen: false }),
 
       addMajorTask: (title: string, customPosition?: Point) => {
-        const cleaned = title.trim();
-        if (!cleaned) return null;
-        const activeBoard = getActiveBoard(get().workspace);
-        const id = generateId('major');
-        const position = customPosition
-          ? { x: Math.round(customPosition.x), y: Math.round(customPosition.y) }
-          : computeNewMajorTaskPosition(activeBoard.majorTasks, {
-              subtaskCardWidth: get().workspace.subtaskCardWidth
-            });
-        const color = pickNextMajorTaskColor(activeBoard.majorTasks.length);
-
-        const newTask: MajorTask = {
-          id,
-          title: cleaned,
-          color,
-          completed: false,
-          collapsed: false,
-          position,
-          subtasks: []
-        };
-
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: [...board.majorTasks, newTask]
-        }));
-        return id;
+        const result = applyResult(
+          ops.addMajorTask(get().workspace, {
+            title,
+            ...(customPosition ? { position: customPosition } : {})
+          })
+        );
+        return result ? result.majorTaskId : null;
       },
 
       renameMajorTask: (majorTaskId: string, title: string) => {
-        const cleaned = title.trim();
-        if (!cleaned) return;
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) =>
-            mt.id === majorTaskId ? { ...mt, title: cleaned } : mt
-          )
-        }));
+        applyResult(ops.renameMajorTask(get().workspace, { majorTaskId, title }));
       },
 
       deleteMajorTask: (majorTaskId: string) => {
-        mutateActiveBoard(
-          (board) => ({
-            ...board,
-            majorTasks: board.majorTasks.filter((mt) => mt.id !== majorTaskId)
-          }),
+        applyResult(
+          ops.deleteMajorTask(get().workspace, { majorTaskId }),
           get().hoveredMajorTaskId === majorTaskId ? { hoveredMajorTaskId: null } : undefined
         );
       },
@@ -583,139 +775,48 @@ export function createAppStore(
         targetId: string,
         placement: 'before' | 'after'
       ) => {
-        if (!sourceId || !targetId || sourceId === targetId) return;
-        mutateActiveBoard((board) => {
-          const sourceIndex = board.majorTasks.findIndex((mt) => mt.id === sourceId);
-          const targetExists = board.majorTasks.some((mt) => mt.id === targetId);
-          if (sourceIndex === -1 || !targetExists) return board;
-
-          const next = [...board.majorTasks];
-          const [moved] = next.splice(sourceIndex, 1);
-          const targetIndex = next.findIndex((mt) => mt.id === targetId);
-          if (targetIndex === -1) return board;
-
-          const insertIndex = placement === 'before' ? targetIndex : targetIndex + 1;
-          next.splice(insertIndex, 0, moved);
-
-          // Skip no-op reorder
-          const unchanged = next.every((mt, idx) => mt.id === board.majorTasks[idx]?.id);
-          if (unchanged) return board;
-
-          return {
-            ...board,
-            majorTasks: autoLayoutMajorTasks(next, {
-              subtaskCardWidth: get().workspace.subtaskCardWidth
-            })
-          };
-        });
+        applyResult(
+          ops.reorderMajorTasks(get().workspace, { sourceId, targetId, placement })
+        );
       },
 
       toggleMajorTaskCompleted: (majorTaskId: string) => {
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) => {
-            if (mt.id !== majorTaskId || mt.subtasks.length > 0) return mt;
-            return { ...mt, completed: !mt.completed };
-          })
-        }));
+        applyResult(ops.toggleMajorTaskCompleted(get().workspace, { majorTaskId }));
       },
 
       toggleMajorTaskCollapsed: (majorTaskId: string) => {
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) =>
-            mt.id === majorTaskId ? { ...mt, collapsed: !mt.collapsed } : mt
-          )
-        }));
+        applyResult(ops.toggleMajorTaskCollapsed(get().workspace, { majorTaskId }));
       },
 
       updateMajorTaskPosition: (majorTaskId: string, position: Point) => {
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) =>
-            mt.id === majorTaskId
-              ? { ...mt, position: { x: Math.round(position.x), y: Math.round(position.y) } }
-              : mt
-          )
-        }));
+        applyResult(
+          ops.updateMajorTaskPosition(get().workspace, { majorTaskId, position })
+        );
       },
 
       addSubtask: (majorTaskId: string, title: string) => {
-        const cleaned = title.trim();
-        if (!cleaned) return null;
-        const activeBoard = getActiveBoard(get().workspace);
-        const parent = activeBoard.majorTasks.find((mt) => mt.id === majorTaskId);
-        if (!parent) return null;
-
-        const id = generateId('sub');
-        const position = computeNewSubtaskPosition(parent, {
-          subtaskCardWidth: get().workspace.subtaskCardWidth
-        });
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) => {
-            if (mt.id !== majorTaskId) return mt;
-            return {
-              ...mt,
-              collapsed: false,
-              subtasks: [
-                ...mt.subtasks,
-                {
-                  id,
-                  title: cleaned,
-                  completed: false,
-                  position
-                }
-              ]
-            };
-          })
-        }));
-        return id;
+        const result = applyResult(
+          ops.addSubtask(get().workspace, { majorTaskId, title })
+        );
+        return result ? result.subtaskId : null;
       },
 
       renameSubtask: (majorTaskId: string, subtaskId: string, title: string) => {
-        const cleaned = title.trim();
-        if (!cleaned) return;
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) => {
-            if (mt.id !== majorTaskId) return mt;
-            return {
-              ...mt,
-              subtasks: mt.subtasks.map((st) =>
-                st.id === subtaskId ? { ...st, title: cleaned } : st
-              )
-            };
-          })
-        }));
+        applyResult(
+          ops.renameSubtask(get().workspace, { majorTaskId, subtaskId, title })
+        );
       },
 
       toggleSubtaskCompleted: (majorTaskId: string, subtaskId: string) => {
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) => {
-            if (mt.id !== majorTaskId) return mt;
-            return {
-              ...mt,
-              subtasks: mt.subtasks.map((st) =>
-                st.id === subtaskId ? { ...st, completed: !st.completed } : st
-              )
-            };
-          })
-        }));
+        applyResult(
+          ops.toggleSubtaskCompleted(get().workspace, { majorTaskId, subtaskId })
+        );
       },
 
       deleteSubtask: (majorTaskId: string, subtaskId: string) => {
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) => {
-            if (mt.id !== majorTaskId) return mt;
-            return {
-              ...mt,
-              subtasks: mt.subtasks.filter((st) => st.id !== subtaskId)
-            };
-          })
-        }));
+        applyResult(
+          ops.deleteSubtask(get().workspace, { majorTaskId, subtaskId })
+        );
       },
 
       requestDeleteSubtask: (majorTaskId: string, subtaskId: string) => {
@@ -740,33 +841,14 @@ export function createAppStore(
         targetSubtaskId: string,
         placement: 'before' | 'after'
       ) => {
-        if (!sourceSubtaskId || !targetSubtaskId || sourceSubtaskId === targetSubtaskId) return;
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) => {
-            if (mt.id !== majorTaskId) return mt;
-            const sourceIdx = mt.subtasks.findIndex((st) => st.id === sourceSubtaskId);
-            const targetExists = mt.subtasks.some((st) => st.id === targetSubtaskId);
-            if (sourceIdx === -1 || !targetExists) return mt;
-
-            const next = [...mt.subtasks];
-            const [moved] = next.splice(sourceIdx, 1);
-            const targetIdx = next.findIndex((st) => st.id === targetSubtaskId);
-            if (targetIdx === -1) return mt;
-
-            const insertIdx = placement === 'before' ? targetIdx : targetIdx + 1;
-            next.splice(insertIdx, 0, moved);
-
-            if (next.every((st, idx) => st.id === mt.subtasks[idx]?.id)) return mt;
-
-            return {
-              ...mt,
-              subtasks: restackBranchSubtasks(next, {
-                subtaskCardWidth: get().workspace.subtaskCardWidth
-              })
-            };
+        applyResult(
+          ops.reorderSubtasks(get().workspace, {
+            majorTaskId,
+            sourceSubtaskId,
+            targetSubtaskId,
+            placement
           })
-        }));
+        );
       },
 
       moveSubtask: (majorTaskId: string, subtaskId: string, direction: 'up' | 'down') => {
@@ -804,31 +886,15 @@ export function createAppStore(
       },
 
       updateSubtaskPosition: (majorTaskId: string, subtaskId: string, position: Point) => {
-        mutateActiveBoard((board) => ({
-          ...board,
-          majorTasks: board.majorTasks.map((mt) => {
-            if (mt.id !== majorTaskId) return mt;
-            return {
-              ...mt,
-              subtasks: mt.subtasks.map((st) =>
-                st.id === subtaskId
-                  ? { ...st, position: { x: Math.round(position.x), y: Math.round(position.y) } }
-                  : st
-              )
-            };
-          })
-        }));
+        applyResult(
+          ops.updateSubtaskPosition(get().workspace, { majorTaskId, subtaskId, position })
+        );
       },
 
       autoLayoutActiveBoard: (measuredHeights?: Record<string, number>) => {
-        const subtaskCardWidth = get().workspace.subtaskCardWidth;
-        mutateActiveBoard(
-          (board) => ({
-            ...board,
-            majorTasks: autoLayoutMajorTasks(board.majorTasks, {
-              subtaskCardWidth,
-              measuredHeights
-            })
+        applyResult(
+          ops.autoLayoutActiveBoard(get().workspace, {
+            ...(measuredHeights ? { measuredHeights } : {})
           }),
           { fitViewSeq: get().fitViewSeq + 1 }
         );
@@ -845,39 +911,21 @@ export function createAppStore(
 
       toggleTheme: () => {
         const next: ThemeMode = get().workspace.theme === 'dark' ? 'light' : 'dark';
-        mutateWorkspace((ws) => ({ ...ws, theme: next }));
+        applyResult(ops.setTheme(get().workspace, { theme: next }));
       },
 
       setTheme: (theme: ThemeMode) => {
         if (get().workspace.theme === theme) return;
-        mutateWorkspace((ws) => ({ ...ws, theme }));
+        applyResult(ops.setTheme(get().workspace, { theme }));
       },
 
       setSubtaskCardWidth: (width: number) => {
-        const clamped = clampSubtaskCardWidth(width);
-        if (get().workspace.subtaskCardWidth === clamped) return;
-        const now = new Date().toISOString();
-        mutateWorkspace(
-          (ws) => {
-            const activeId = getActiveBoard(ws).id;
-            return {
-              ...ws,
-              subtaskCardWidth: clamped,
-              boards: ws.boards.map((board) =>
-                board.id === activeId
-                  ? {
-                      ...board,
-                      updatedAt: now,
-                      majorTasks: autoLayoutMajorTasks(board.majorTasks, {
-                        subtaskCardWidth: clamped
-                      })
-                    }
-                  : board
-              )
-            };
-          },
-          { fitViewSeq: get().fitViewSeq + 1 }
-        );
+        const currentWidth = get().workspace.subtaskCardWidth;
+        const result = ops.setSubtaskCardWidth(get().workspace, { width });
+        if (!result.ok || result.workspace.subtaskCardWidth === currentWidth) return;
+        applyResult(result, {
+          fitViewSeq: get().fitViewSeq + 1
+        });
       },
 
       setPinMode: async (mode: PinMode) => {
@@ -904,40 +952,16 @@ export function createAppStore(
       },
 
       addIdea: (content: string) => {
-        const cleaned = content.trim();
-        if (!cleaned) return null;
-        const now = new Date().toISOString();
-        const id = generateId('idea');
-        const newIdea: IdeaItem = {
-          id,
-          content: cleaned,
-          createdAt: now,
-          updatedAt: now
-        };
-        mutateWorkspace((ws) => ({
-          ...ws,
-          ideas: [newIdea, ...(ws.ideas ?? [])]
-        }));
-        return id;
+        const result = applyResult(ops.addIdea(get().workspace, { content }));
+        return result ? result.ideaId : null;
       },
 
       updateIdea: (ideaId: string, content: string) => {
-        const cleaned = content.trim();
-        if (!cleaned) return;
-        const now = new Date().toISOString();
-        mutateWorkspace((ws) => ({
-          ...ws,
-          ideas: (ws.ideas ?? []).map((idea) =>
-            idea.id === ideaId ? { ...idea, content: cleaned, updatedAt: now } : idea
-          )
-        }));
+        applyResult(ops.updateIdea(get().workspace, { ideaId, content }));
       },
 
       deleteIdea: (ideaId: string) => {
-        mutateWorkspace((ws) => ({
-          ...ws,
-          ideas: (ws.ideas ?? []).filter((idea) => idea.id !== ideaId)
-        }));
+        applyResult(ops.deleteIdea(get().workspace, { ideaId }));
       },
 
       requestDeleteIdea: (ideaId: string) => {
@@ -955,14 +979,12 @@ export function createAppStore(
       },
 
       promoteIdeaToMajorTask: (ideaId: string) => {
-        const target = (get().workspace.ideas ?? []).find((idea) => idea.id === ideaId);
-        if (!target) return;
-        const firstLine = target.content.split(/\r?\n/)[0]?.trim() || target.content.trim();
-        const title = firstLine.length > 60 ? `${firstLine.slice(0, 60)}...` : firstLine;
-        const id = get().addMajorTask(title);
-        if (id) {
-          get().requestFocusMajorTask(id);
-          get().showNotice('success', `已将灵感「${title}」添加为画布大任务。`);
+        const result = applyResult(
+          ops.promoteIdeaToMajorTask(get().workspace, { ideaId })
+        );
+        if (result) {
+          get().requestFocusMajorTask(result.majorTaskId);
+          get().showNotice('success', `已将灵感「${result.title}」添加为画布大任务。`);
         }
       },
 
@@ -996,12 +1018,27 @@ export function createAppStore(
           nextState.hoveredMajorTaskId = null;
           nextState.focusRequest = null;
           nextState.pendingDelete = null;
+          nextState.copyDialog = null;
           nextState.fitViewSeq = get().fitViewSeq + 1;
+        } else if (res.workspace) {
+          nextState.workspace = res.workspace;
+          nextState.hoveredMajorTaskId = null;
+          nextState.focusRequest = null;
+          nextState.pendingDelete = null;
+          nextState.copyDialog = null;
+        }
+        if (res.revision) {
+          nextState.revision = res.revision;
         }
         if (res.aiSettings) {
           nextState.aiSettings = res.aiSettings;
         }
 
+        if (res.workspace) {
+          // Data directory or workspace content was replaced: drop any local
+          // debounced edits and invalidate in-flight saves before adopting it.
+          cancelPendingSave();
+        }
         set(nextState);
         return { ok: true as const, migrated: res.migrated };
       },
@@ -1313,17 +1350,18 @@ export function createAppStore(
       importBackup: async () => {
         const api = getApi();
         if (!api) return;
+        await get().flushSave();
         const res = await api.workspace.importBackup();
         if (res.canceled) return;
         if (!res.ok) {
           get().showNotice('error', `导入失败：${res.error}`);
           return;
         }
-        set({
-          workspace: res.workspace,
+        adoptServerWorkspace(res.workspace, res.revision, {
           hoveredMajorTaskId: null,
           focusRequest: null,
           pendingDelete: null,
+          copyDialog: null,
           fitViewSeq: get().fitViewSeq + 1
         });
         get().showNotice('success', `已从 ${res.filePath} 导入备份。`);
