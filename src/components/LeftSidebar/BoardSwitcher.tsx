@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  BarChart3,
+  CalendarCheck2,
   Check,
   Copy,
   Download,
   FolderPlus,
+  History,
   Lightbulb,
   Minimize2,
   Moon,
@@ -18,10 +21,13 @@ import {
   Upload,
   X
 } from 'lucide-react';
+import { computeBoardProgress } from '../../domain/progress';
 import {
   getActiveBoard,
-  getActiveBoards,
+  getActiveNormalBoards,
   getArchivedBoards,
+  getDailyBoard,
+  isDailyBoard,
   useAppStore
 } from '../../store/useAppStore';
 
@@ -32,11 +38,12 @@ export function BoardSwitcher() {
   const isIdeaPoolOpen = useAppStore((s) => s.isIdeaPoolOpen);
   const createBoard = useAppStore((s) => s.createBoard);
   const switchBoard = useAppStore((s) => s.switchBoard);
+  const switchToDailyBoard = useAppStore((s) => s.switchToDailyBoard);
   const renameBoard = useAppStore((s) => s.renameBoard);
   const requestDeleteBoard = useAppStore((s) => s.requestDeleteBoard);
   const archiveBoard = useAppStore((s) => s.archiveBoard);
   const openCopyBoardDialog = useAppStore((s) => s.openCopyBoardDialog);
-  const openArchivedBoards = useAppStore((s) => s.openArchivedBoards);
+  const openArchiveCenter = useAppStore((s) => s.openArchiveCenter);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const setPinMode = useAppStore((s) => s.setPinMode);
   const toggleIdeaPool = useAppStore((s) => s.toggleIdeaPool);
@@ -44,12 +51,23 @@ export function BoardSwitcher() {
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
 
-  const activeBoards = getActiveBoards(workspace);
+  const normalActiveBoards = getActiveNormalBoards(workspace);
   const archivedBoards = getArchivedBoards(workspace);
   const activeBoard = getActiveBoard(workspace);
-  const canDelete = activeBoards.length > 1;
+  const dailyBoard = getDailyBoard(workspace);
+  const onDailyBoard = isDailyBoard(activeBoard);
+  const canDelete = !onDailyBoard && normalActiveBoards.length > 1;
   const aiConfigured = Boolean(aiSettings.baseUrl.trim() && aiSettings.model.trim());
   const ideaCount = (workspace.ideas ?? []).length;
+  const activeArchivedTaskCount = (activeBoard.archivedMajorTasks ?? []).length;
+
+  const dailyProgress = useMemo(
+    () => computeBoardProgress(dailyBoard?.majorTasks ?? []),
+    [dailyBoard?.majorTasks]
+  );
+  const dailyDateShort = workspace.daily?.activeDate
+    ? workspace.daily.activeDate.slice(5)
+    : '';
 
   const [mode, setMode] = useState<'idle' | 'create' | 'rename'>('idle');
   const [draftName, setDraftName] = useState('');
@@ -236,18 +254,48 @@ export function BoardSwitcher() {
             </button>
 
             {menuOpen && (
-              <div className="dropdown-menu" role="menu" style={{ minWidth: 184 }}>
+              <div className="dropdown-menu" role="menu" style={{ minWidth: 196 }}>
                 <button
                   type="button"
                   className="dropdown-item"
                   onClick={() => {
                     setMenuOpen(false);
-                    archiveBoard(activeBoard.id);
+                    openArchiveCenter('daily');
                   }}
                 >
-                  <Archive size={14} />
-                  <span>归档当前看板</span>
+                  <BarChart3 size={14} style={{ color: 'var(--accent)' }} />
+                  <span style={{ flex: 1 }}>归档与统计中心</span>
+                  {archivedBoards.length > 0 && (
+                    <span className="major-ratio-badge">{archivedBoards.length}</span>
+                  )}
                 </button>
+                {!onDailyBoard && (
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      openArchiveCenter('timeline', activeBoard.id);
+                    }}
+                  >
+                    <History size={14} style={{ color: 'var(--accent)' }} />
+                    <span style={{ flex: 1 }}>本看板归档时间线</span>
+                    <span className="major-ratio-badge">{activeArchivedTaskCount}</span>
+                  </button>
+                )}
+                {!onDailyBoard && (
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      archiveBoard(activeBoard.id);
+                    }}
+                  >
+                    <Archive size={14} />
+                    <span>归档当前看板</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="dropdown-item"
@@ -258,18 +306,6 @@ export function BoardSwitcher() {
                 >
                   <Copy size={14} />
                   <span>复制看板</span>
-                </button>
-                <button
-                  type="button"
-                  className="dropdown-item"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    openArchivedBoards();
-                  }}
-                >
-                  <Archive size={14} style={{ color: 'var(--accent)' }} />
-                  <span style={{ flex: 1 }}>已归档看板</span>
-                  <span className="major-ratio-badge">{archivedBoards.length}</span>
                 </button>
                 <button
                   type="button"
@@ -297,33 +333,67 @@ export function BoardSwitcher() {
                   <Pencil size={14} />
                   <span>重命名当前看板</span>
                 </button>
-                <button
-                  type="button"
-                  className="dropdown-item danger"
-                  disabled={!canDelete}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    requestDeleteBoard(activeBoard.id);
-                  }}
-                >
-                  <Trash2 size={14} />
-                  <span>删除当前看板</span>
-                </button>
+                {!onDailyBoard && (
+                  <button
+                    type="button"
+                    className="dropdown-item danger"
+                    disabled={!canDelete}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      requestDeleteBoard(activeBoard.id);
+                    }}
+                  >
+                    <Trash2 size={14} />
+                    <span>删除当前看板</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
         </div>
       </div>
 
+      {/* Permanent pinned Daily Board entry */}
+      {dailyBoard && (
+        <button
+          type="button"
+          className={`daily-entry-btn${onDailyBoard ? ' active' : ''}`}
+          onClick={switchToDailyBoard}
+          title="进入完整每日看板（每日 00:00 自动归档并开启全新一天）"
+        >
+          <CalendarCheck2 size={15} className="daily-entry-icon" />
+          <span className="daily-entry-label">{dailyBoard.name}</span>
+          {dailyDateShort && <span className="daily-entry-date">{dailyDateShort}</span>}
+          <span
+            className={`daily-entry-badge${
+              dailyProgress.total > 0 && dailyProgress.completed === dailyProgress.total
+                ? ' complete'
+                : ''
+            }`}
+          >
+            {dailyProgress.completed}/{dailyProgress.total}
+          </span>
+        </button>
+      )}
+
       {mode === 'idle' ? (
         <div className="board-row">
           <select
             className="board-select"
-            value={activeBoard.id}
-            onChange={(e) => switchBoard(e.target.value)}
-            aria-label="选择任务看板"
+            value={onDailyBoard ? '__daily__' : activeBoard.id}
+            onChange={(e) => {
+              if (e.target.value && e.target.value !== '__daily__') {
+                switchBoard(e.target.value);
+              }
+            }}
+            aria-label="选择项目看板"
           >
-            {activeBoards.map((board) => (
+            {onDailyBoard && (
+              <option value="__daily__" disabled>
+                切换项目看板…
+              </option>
+            )}
+            {normalActiveBoards.map((board) => (
               <option key={board.id} value={board.id}>
                 {board.name}
               </option>
@@ -334,7 +404,7 @@ export function BoardSwitcher() {
             type="button"
             className="icon-btn"
             onClick={startCreate}
-            title="新建看板"
+            title="新建项目看板"
             aria-label="新建看板"
           >
             <FolderPlus size={15} />
@@ -343,30 +413,34 @@ export function BoardSwitcher() {
             type="button"
             className="icon-btn"
             onClick={startRename}
-            title="重命名看板"
+            title="重命名当前看板"
             aria-label="重命名看板"
           >
             <Pencil size={14} />
           </button>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => archiveBoard(activeBoard.id)}
-            title="归档当前看板"
-            aria-label="归档当前看板"
-          >
-            <Archive size={14} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn danger"
-            disabled={!canDelete}
-            onClick={() => requestDeleteBoard(activeBoard.id)}
-            title={canDelete ? '删除当前看板' : '至少保留一个活跃看板'}
-            aria-label="删除看板"
-          >
-            <Trash2 size={14} />
-          </button>
+          {!onDailyBoard && (
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => archiveBoard(activeBoard.id)}
+                title="归档当前看板"
+                aria-label="归档当前看板"
+              >
+                <Archive size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn danger"
+                disabled={!canDelete}
+                onClick={() => requestDeleteBoard(activeBoard.id)}
+                title={canDelete ? '删除当前看板' : '至少保留一个活跃项目看板'}
+                aria-label="删除看板"
+              >
+                <Trash2 size={14} />
+              </button>
+            </>
+          )}
         </div>
       ) : (
         <div className="board-row">
@@ -402,18 +476,31 @@ export function BoardSwitcher() {
         </div>
       )}
 
-      {archivedBoards.length > 0 && (
+      <div className="archive-strip-row">
+        {!onDailyBoard && (
+          <button
+            type="button"
+            className="archived-strip-btn"
+            onClick={() => openArchiveCenter('timeline', activeBoard.id)}
+            title="查看当前看板已归档的大任务时间线"
+          >
+            <History size={13} style={{ color: 'var(--accent)' }} />
+            <span>本看板时间线 ({activeArchivedTaskCount})</span>
+          </button>
+        )}
         <button
           type="button"
           className="archived-strip-btn"
-          onClick={openArchivedBoards}
-          title="查看或恢复已归档的看板"
+          onClick={() => openArchiveCenter('daily')}
+          title="查看每日统计、归档时间线与已归档看板"
         >
-          <Archive size={13} style={{ color: 'var(--accent)' }} />
-          <span>已归档看板 ({archivedBoards.length})</span>
-          <span className="archived-strip-action">查看 / 恢复</span>
+          <BarChart3 size={13} style={{ color: 'var(--accent)' }} />
+          <span>{onDailyBoard ? '每日统计与归档中心' : '统计与归档'}</span>
+          {archivedBoards.length > 0 && (
+            <span className="archived-strip-action">{archivedBoards.length} 看板</span>
+          )}
         </button>
-      )}
+      </div>
     </header>
   );
 }

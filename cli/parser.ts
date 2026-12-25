@@ -22,6 +22,7 @@ interface RawFlags {
   confirm: boolean;
   keepStatus: boolean;
   switch: boolean;
+  all: boolean;
   dataDir?: string;
   ifRev?: string;
   board?: string;
@@ -31,6 +32,8 @@ interface RawFlags {
   after?: string;
   title?: string;
   content?: string;
+  range?: string;
+  limit?: string;
   completed?: boolean;
   collapsed?: boolean;
 }
@@ -65,7 +68,8 @@ const BOOLEAN_FLAGS = new Set([
   '--dry-run',
   '--confirm',
   '--keep-status',
-  '--switch'
+  '--switch',
+  '--all'
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -79,7 +83,9 @@ const VALUE_FLAGS = new Set([
   '--title',
   '--content',
   '--completed',
-  '--collapsed'
+  '--collapsed',
+  '--range',
+  '--limit'
 ]);
 
 const GLOBAL_FLAGS = new Set(['--json', '--help', '--data-dir']);
@@ -105,7 +111,14 @@ const ALLOWED_FLAGS_BY_OP: Record<string, ReadonlySet<string>> = {
   'task.collapse': new Set([...WRITE_FLAGS, '--board', '--collapsed']),
   'task.reorder': new Set([...WRITE_FLAGS, '--board', '--before', '--after']),
   'task.copy': new Set([...WRITE_FLAGS, '--board', '--to-board', '--new-board', '--keep-status']),
+  'task.archive': new Set([...WRITE_FLAGS, '--board']),
+  'task.unarchive': new Set([...WRITE_FLAGS, '--board']),
+  'task.archived': new Set(['--board', '--all']),
+  'task.archived.delete': new Set([...DELETE_FLAGS, '--board']),
   'task.delete': new Set([...DELETE_FLAGS, '--board']),
+  'daily.show': new Set([]),
+  'daily.history': new Set(['--limit']),
+  'daily.stats': new Set(['--range']),
   'sub.add': new Set([...WRITE_FLAGS, '--board', '--title']),
   'sub.update': new Set([...WRITE_FLAGS, '--board', '--title', '--completed']),
   'sub.toggle': new Set([...WRITE_FLAGS, '--board']),
@@ -129,7 +142,8 @@ export function parseCliArgs(argv: string[]): ParsedCli {
     dryRun: false,
     confirm: false,
     keepStatus: false,
-    switch: false
+    switch: false,
+    all: false
   };
   const seenFlags = new Set<string>();
   const positionals: string[] = [];
@@ -172,6 +186,9 @@ export function parseCliArgs(argv: string[]): ParsedCli {
             break;
           case '--switch':
             flags.switch = true;
+            break;
+          case '--all':
+            flags.all = true;
             break;
         }
         continue;
@@ -225,6 +242,12 @@ export function parseCliArgs(argv: string[]): ParsedCli {
           break;
         case '--collapsed':
           flags.collapsed = parseBooleanFlag(name, value);
+          break;
+        case '--range':
+          flags.range = value;
+          break;
+        case '--limit':
+          flags.limit = value;
           break;
       }
       continue;
@@ -486,6 +509,33 @@ export function parseCliArgs(argv: string[]): ParsedCli {
           op = 'task.copy';
           break;
         }
+        case 'archive':
+          requireExactArgs(args, 1, 'task archive <taskRef> [--board <ref>]');
+          params.task = requireRef(args[0], 'task reference');
+          setBoardFlag();
+          op = 'task.archive';
+          break;
+        case 'unarchive':
+          requireExactArgs(args, 1, 'task unarchive <taskRef> [--board <ref>]');
+          params.task = requireRef(args[0], 'archived task reference');
+          setBoardFlag();
+          op = 'task.unarchive';
+          break;
+        case 'archived':
+          if (args.length > 0) parseError(`Unexpected argument: ${args[0]}`);
+          if (flags.all && flags.board !== undefined) {
+            parseError('Specify either --board or --all for task archived, not both.');
+          }
+          if (flags.all) params.all = true;
+          else setBoardFlag();
+          op = 'task.archived';
+          break;
+        case 'archived-delete':
+          requireExactArgs(args, 1, 'task archived-delete <taskRef> [--board <ref>] --confirm');
+          params.task = requireRef(args[0], 'archived task reference');
+          setBoardFlag();
+          op = 'task.archived.delete';
+          break;
         case 'delete':
           requireExactArgs(args, 1, 'task delete <taskRef> [--board <ref>] --confirm');
           params.task = requireRef(args[0], 'task reference');
@@ -632,6 +682,50 @@ export function parseCliArgs(argv: string[]): ParsedCli {
       break;
     }
 
+    case 'daily': {
+      const action = rest[0];
+      const args = rest.slice(1);
+      if (!action) {
+        parseError('Missing daily subcommand (show/history/stats).');
+      }
+      switch (action) {
+        case 'show':
+          if (args.length > 0) parseError(`Unexpected argument: ${args[0]}`);
+          op = 'daily.show';
+          break;
+        case 'history':
+          if (args.length > 1) {
+            parseError('Usage: daily history [<YYYY-MM-DD>] [--limit <N>]');
+          }
+          if (args.length === 1) {
+            params.date = requireRef(args[0], 'date (YYYY-MM-DD)');
+          }
+          if (flags.limit !== undefined) {
+            const parsedLimit = Number(flags.limit);
+            if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+              parseError('--limit must be a positive integer.');
+            }
+            params.limit = parsedLimit;
+          }
+          op = 'daily.history';
+          break;
+        case 'stats':
+          if (args.length > 0) parseError(`Unexpected argument: ${args[0]}`);
+          if (flags.range !== undefined) {
+            const r = flags.range.trim().toLowerCase();
+            if (r !== '7d' && r !== '30d' && r !== 'all') {
+              parseError('--range must be one of: 7d, 30d, all.');
+            }
+            params.range = r;
+          }
+          op = 'daily.stats';
+          break;
+        default:
+          parseError(`Unknown daily subcommand: ${action}`);
+      }
+      break;
+    }
+
     case 'layout': {
       const action = rest[0];
       const args = rest.slice(1);
@@ -712,7 +806,14 @@ Commands:
   task collapse <taskRef> [--collapsed <true|false>] [--board <ref>]
   task reorder <taskRef> (--before <taskRef> | --after <taskRef>) [--board <ref>]
   task copy <taskRef>... (--to-board <boardRef> | --new-board <name>) [--board <sourceBoard>] [--keep-status]
+  task archive <taskRef> [--board <ref>]
+  task unarchive <taskRef> [--board <ref>]
+  task archived [--board <ref> | --all]
+  task archived-delete <taskRef> [--board <ref>] --confirm
   task delete <taskRef> [--board <ref>] --confirm
+  daily show
+  daily history [<YYYY-MM-DD>] [--limit <N>]
+  daily stats [--range 7d|30d|all]
   sub add <taskRef> <title...> [--board <ref>]
   sub update <taskRef> <subRef> [--title <title>] [--completed <true|false>] [--board <ref>]
   sub toggle <taskRef> <subRef> [--board <ref>]

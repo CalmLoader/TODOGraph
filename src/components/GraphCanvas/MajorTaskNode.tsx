@@ -1,6 +1,7 @@
 import { useState, type CSSProperties } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
 import {
+  Archive,
   Check,
   ChevronDown,
   ChevronRight,
@@ -14,7 +15,7 @@ import {
 } from 'lucide-react';
 import { computeMajorTaskProgress } from '../../domain/progress';
 import type { MajorTask } from '../../domain/types';
-import { useAppStore } from '../../store/useAppStore';
+import { getActiveBoard, isDailyBoard, useAppStore } from '../../store/useAppStore';
 import { AutoResizeTextarea } from '../Common/AutoResizeTextarea';
 
 export type MajorNodeData = {
@@ -26,10 +27,12 @@ export type MajorFlowNode = Node<MajorNodeData, 'majorTask'>;
 export function MajorTaskNode({ data }: NodeProps<MajorFlowNode>) {
   const { majorTask } = data;
 
+  const workspace = useAppStore((s) => s.workspace);
   const hoveredMajorTaskId = useAppStore((s) => s.hoveredMajorTaskId);
   const setHoveredMajorTaskId = useAppStore((s) => s.setHoveredMajorTaskId);
   const renameMajorTask = useAppStore((s) => s.renameMajorTask);
   const requestDeleteMajorTask = useAppStore((s) => s.requestDeleteMajorTask);
+  const archiveMajorTask = useAppStore((s) => s.archiveMajorTask);
   const openCopyMajorTasksDialog = useAppStore((s) => s.openCopyMajorTasksDialog);
   const toggleMajorTaskCompleted = useAppStore((s) => s.toggleMajorTaskCompleted);
   const toggleMajorTaskCollapsed = useAppStore((s) => s.toggleMajorTaskCollapsed);
@@ -43,6 +46,8 @@ export function MajorTaskNode({ data }: NodeProps<MajorFlowNode>) {
   const [addingSubtask, setAddingSubtask] = useState(false);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState('');
 
+  const activeBoard = getActiveBoard(workspace);
+  const onDailyBoard = isDailyBoard(activeBoard);
   const progress = computeMajorTaskProgress(majorTask);
   const isHighlighted = hoveredMajorTaskId === majorTask.id;
   const isDimmed = hoveredMajorTaskId !== null && !isHighlighted;
@@ -227,6 +232,23 @@ export function MajorTaskNode({ data }: NodeProps<MajorFlowNode>) {
               aria-label={majorTask.collapsed ? '展开小任务' : '折叠小任务'}
             >
               {majorTask.collapsed ? <ChevronRight size={15} /> : <ChevronDown size={15} />}
+            </button>
+          )}
+
+          {!onDailyBoard && (
+            <button
+              type="button"
+              className={`node-mini-icon${progress.isCompleted ? ' archive-ready' : ''}`}
+              disabled={!progress.isCompleted}
+              onClick={() => archiveMajorTask(majorTask.id)}
+              title={
+                progress.isCompleted
+                  ? '归档此已完成大任务到本看板时间线'
+                  : `全部完成后可归档（当前 ${progress.completed}/${progress.total}）`
+              }
+              aria-label="归档大任务"
+            >
+              <Archive size={13} />
             </button>
           )}
 

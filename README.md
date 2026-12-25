@@ -75,7 +75,7 @@ pnpm package:win
 ```
 
 打包完成后会在 `dist/` 目录生成可直接使用的程序：
-- `dist/TODOGraph-1.0.2-portable.exe`：单文件绿色便携版，可复制到任意目录双击直接运行，无需安装。
+- `dist/TODOGraph-1.0.3-portable.exe`：单文件绿色便携版，可复制到任意目录双击直接运行，无需安装。
 - `dist/win-unpacked/TODOGraph.exe`：免解压目录版，启动速度更快。
 - `dist/todograph.exe`：免安装 Node.js 的独立命令行工具，供脚本与 AI Agent 读写任务数据，详见 [CLI 使用指南](docs/cli-agent-guide.md)。
 

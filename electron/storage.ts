@@ -7,6 +7,7 @@ import type {
   WorkspaceLoadResult,
   WorkspaceSaveResult
 } from '../src/domain/types';
+import { formatLocalDateKey, rolloverDailyBoardIfNeeded } from '../src/domain/daily';
 import { computeWorkspaceRevision } from '../src/domain/revision';
 import {
   createStarterWorkspace,
@@ -43,6 +44,28 @@ export interface SaveWorkspaceOptions {
   baseRevision?: string;
 }
 
+export interface LoadWorkspaceOptions {
+  /**
+   * Whether load-time upgrades (starter creation, corrupt recovery, legacy daily
+   * injection, and catch-up daily rollover) may be persisted to disk.
+   * Defaults to `true`. Set `false` for lock-free read-only probes.
+   */
+  persistMutations?: boolean;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isRawLegacyWorkspaceMissingDaily(raw: unknown): boolean {
+  if (!isPlainRecord(raw)) return false;
+  if (!isPlainRecord(raw.daily) || typeof raw.daily.activeDate !== 'string') {
+    return true;
+  }
+  if (!Array.isArray(raw.boards)) return false;
+  return !raw.boards.some((b) => isPlainRecord(b) && b.kind === 'daily');
+}
+
 export class LocalStorageService {
   private readonly workspacePath: string;
   private readonly settingsPath: string;
@@ -74,23 +97,80 @@ export class LocalStorageService {
     return run;
   }
 
-  async loadWorkspace(): Promise<WorkspaceLoadResult> {
-    return this.runExclusive(() => this.loadWorkspaceExclusive());
+  async loadWorkspace(
+    now: Date = new Date(),
+    options: LoadWorkspaceOptions = {}
+  ): Promise<WorkspaceLoadResult> {
+    return this.runExclusive(() => this.loadWorkspaceExclusive(now, options));
+  }
+
+  /**
+   * Pure read-only probe used by offline read-only CLI commands to check
+   * whether loading `workspace.json` at `now` would need to write to disk
+   * (initial starter file, corrupt recovery, legacy schema upgrade, or
+   * local-midnight daily rollover). Never mutates disk state.
+   */
+  async needsPersistenceOnLoad(now: Date = new Date()): Promise<boolean> {
+    let rawText: string;
+    try {
+      rawText = await fs.readFile(this.workspacePath, 'utf-8');
+    } catch {
+      return true;
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(rawText);
+      if (isRawLegacyWorkspaceMissingDaily(parsed)) {
+        return true;
+      }
+      const fallbackDateKey = formatLocalDateKey(now);
+      const validated = validateWorkspaceData(parsed, { fallbackDateKey });
+      if (!validated.ok) return true;
+      const rollover = rolloverDailyBoardIfNeeded(validated.data, now);
+      return rollover.rolledOver;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Checks whether the built-in Daily Board needs local-midnight rollover,
+   * persisting the rolled-over workspace if a new day has begun.
+   */
+  async rolloverDailyIfNeeded(
+    now: Date = new Date()
+  ): Promise<{ rolledOver: boolean; workspace: WorkspaceData; revision: string }> {
+    return this.runExclusive(async () => {
+      const loaded = await this.loadWorkspaceExclusive(now);
+      return {
+        rolledOver: Boolean(loaded.rolledOver),
+        workspace: loaded.workspace,
+        revision: loaded.revision
+      };
+    });
   }
 
   /**
    * Reads and validates workspace.json without taking the queue. Callers must
    * already hold `runExclusive` when combining this with a later write.
+   * Automatically performs catch-up daily rollover when the local calendar date
+   * has advanced past `workspace.daily.activeDate`.
    */
-  async loadWorkspaceExclusive(): Promise<WorkspaceLoadResult> {
+  async loadWorkspaceExclusive(
+    now: Date = new Date(),
+    options: LoadWorkspaceOptions = {}
+  ): Promise<WorkspaceLoadResult> {
+    const persistMutations = options.persistMutations ?? true;
     let rawText: string;
     try {
       rawText = await fs.readFile(this.workspacePath, 'utf-8');
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
-        const starter = createStarterWorkspace();
-        await atomicWriteJson(this.workspacePath, starter);
+        const starter = createStarterWorkspace(now.toISOString());
+        if (persistMutations) {
+          await atomicWriteJson(this.workspacePath, starter);
+        }
         return { workspace: starter, revision: computeWorkspaceRevision(starter) };
       }
       throw error;
@@ -98,28 +178,38 @@ export class LocalStorageService {
 
     try {
       const parsed: unknown = JSON.parse(rawText);
-      const validated = validateWorkspaceData(parsed);
+      const needsLegacyUpgrade = isRawLegacyWorkspaceMissingDaily(parsed);
+      const validated = validateWorkspaceData(parsed, {
+        fallbackDateKey: formatLocalDateKey(now)
+      });
       if (validated.ok) {
+        const rollover = rolloverDailyBoardIfNeeded(validated.data, now);
+        if ((rollover.rolledOver || needsLegacyUpgrade) && persistMutations) {
+          await atomicWriteJson(this.workspacePath, rollover.workspace);
+        }
         return {
-          workspace: validated.data,
-          revision: computeWorkspaceRevision(validated.data)
+          workspace: rollover.workspace,
+          revision: computeWorkspaceRevision(rollover.workspace),
+          ...(rollover.rolledOver ? { rolledOver: true } : {})
         };
       }
     } catch {
       // Fall through to corrupt-file recovery
     }
 
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const corruptBackupPath = join(this.dataDir, `workspace.corrupt.${timestamp}.json`);
-    await fs.copyFile(this.workspacePath, corruptBackupPath);
-
-    const fallback = createStarterWorkspace();
-    await atomicWriteJson(this.workspacePath, fallback);
+    const fallback = createStarterWorkspace(now.toISOString());
+    let corruptBackupPath: string | undefined;
+    if (persistMutations) {
+      const timestamp = now.toISOString().replace(/[:.]/g, '-');
+      corruptBackupPath = join(this.dataDir, `workspace.corrupt.${timestamp}.json`);
+      await fs.copyFile(this.workspacePath, corruptBackupPath);
+      await atomicWriteJson(this.workspacePath, fallback);
+    }
     return {
       workspace: fallback,
       revision: computeWorkspaceRevision(fallback),
       recoveredFromCorrupt: true,
-      corruptBackupPath
+      ...(corruptBackupPath ? { corruptBackupPath } : {})
     };
   }
 
@@ -200,7 +290,8 @@ export class LocalStorageService {
 
   async importBackupFromFile(
     filePath: string,
-    fallbackTheme: ThemeMode = 'dark'
+    fallbackTheme: ThemeMode = 'dark',
+    now: Date = new Date()
   ): Promise<
     { ok: true; workspace: WorkspaceData; revision: string } | { ok: false; error: string }
   > {
@@ -222,16 +313,19 @@ export class LocalStorageService {
         return { ok: false, error: '所选文件不是有效的 JSON 文件。' };
       }
 
-      const validated = validateAndConvertBackup(parsed, fallbackTheme);
+      const validated = validateAndConvertBackup(parsed, fallbackTheme, {
+        fallbackDateKey: formatLocalDateKey(now)
+      });
       if (!validated.ok) {
         return { ok: false, error: validated.error };
       }
 
-      await atomicWriteJson(this.workspacePath, validated.data);
+      const rollover = rolloverDailyBoardIfNeeded(validated.data, now);
+      await atomicWriteJson(this.workspacePath, rollover.workspace);
       return {
         ok: true,
-        workspace: validated.data,
-        revision: computeWorkspaceRevision(validated.data)
+        workspace: rollover.workspace,
+        revision: computeWorkspaceRevision(rollover.workspace)
       };
     });
   }

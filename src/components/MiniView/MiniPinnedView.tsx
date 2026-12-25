@@ -11,7 +11,12 @@ import {
   Trash2
 } from 'lucide-react';
 import { computeBoardProgress, computeMajorTaskProgress } from '../../domain/progress';
-import { getActiveBoard, getActiveBoards, useAppStore } from '../../store/useAppStore';
+import {
+  getActiveBoard,
+  getActiveBoards,
+  isDailyBoard,
+  useAppStore
+} from '../../store/useAppStore';
 import { CircularProgressRing } from '../LeftSidebar/CircularProgressRing';
 
 export function MiniPinnedView() {
@@ -60,7 +65,7 @@ export function MiniPinnedView() {
           >
             {activeBoards.map((board) => (
               <option key={board.id} value={board.id}>
-                {board.name}
+                {isDailyBoard(board) ? `每日 · ${board.name}` : board.name}
               </option>
             ))}
           </select>

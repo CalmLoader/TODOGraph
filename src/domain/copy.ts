@@ -69,6 +69,12 @@ function collectUsedIds(workspace: WorkspaceData): Set<string> {
         used.add(sub.id);
       }
     }
+    for (const archived of board.archivedMajorTasks ?? []) {
+      used.add(archived.id);
+      for (const sub of archived.subtasks) {
+        used.add(sub.id);
+      }
+    }
   }
   for (const idea of workspace.ideas ?? []) {
     used.add(idea.id);
@@ -97,7 +103,8 @@ function createIdFactory(
 function cloneMajorTask(
   task: MajorTask,
   nextId: (prefix: string) => string,
-  keepStatus: boolean
+  keepStatus: boolean,
+  now: string
 ): MajorTask {
   return {
     id: nextId('major'),
@@ -106,11 +113,14 @@ function cloneMajorTask(
     completed: keepStatus ? task.completed : false,
     collapsed: task.collapsed,
     position: { x: task.position.x, y: task.position.y },
+    createdAt: now,
+    ...(keepStatus && task.completedAt ? { completedAt: task.completedAt } : {}),
     subtasks: task.subtasks.map((subtask) => ({
       id: nextId('sub'),
       title: subtask.title,
       completed: keepStatus ? subtask.completed : false,
-      position: { x: subtask.position.x, y: subtask.position.y }
+      position: { x: subtask.position.x, y: subtask.position.y },
+      ...(keepStatus && subtask.completedAt ? { completedAt: subtask.completedAt } : {})
     }))
   };
 }
@@ -258,7 +268,9 @@ export function copyMajorTasksToBoard(
   let cloned: MajorTask[];
   try {
     nextId = createIdFactory(workspace, ctx);
-    cloned = selectedTasks.map((task) => cloneMajorTask(task, nextId, Boolean(params.keepStatus)));
+    cloned = selectedTasks.map((task) =>
+      cloneMajorTask(task, nextId, Boolean(params.keepStatus), now)
+    );
   } catch (error) {
     return domainError(
       'INTERNAL_ERROR',
@@ -300,7 +312,7 @@ export function copyMajorTaskSnapshotToBoard(
   try {
     nextId = createIdFactory(workspace, ctx);
     cloned = params.majorTasks.map((task) =>
-      cloneMajorTask(task, nextId, Boolean(params.keepStatus))
+      cloneMajorTask(task, nextId, Boolean(params.keepStatus), now)
     );
   } catch (error) {
     return domainError('INTERNAL_ERROR', error instanceof Error ? error.message : String(error));
@@ -335,7 +347,7 @@ export function copyBoard(
   try {
     nextId = createIdFactory(workspace, ctx);
     cloned = sourceBoard.majorTasks.map((task) =>
-      cloneMajorTask(task, nextId, Boolean(params.keepStatus))
+      cloneMajorTask(task, nextId, Boolean(params.keepStatus), now)
     );
   } catch (error) {
     return domainError('INTERNAL_ERROR', error instanceof Error ? error.message : String(error));

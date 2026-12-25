@@ -28,7 +28,7 @@ describe('LocalStorageService', () => {
 
     const initial = await service.loadWorkspace();
     expect(initial.recoveredFromCorrupt).toBeUndefined();
-    expect(initial.workspace.boards).toHaveLength(1);
+    expect(initial.workspace.boards).toHaveLength(2);
 
     const updated = {
       ...initial.workspace,
@@ -37,7 +37,8 @@ describe('LocalStorageService', () => {
         {
           ...initial.workspace.boards[0],
           name: '自定义看板'
-        }
+        },
+        ...initial.workspace.boards.slice(1)
       ]
     };
 
@@ -60,7 +61,7 @@ describe('LocalStorageService', () => {
     const loaded = await service.loadWorkspace();
     expect(loaded.recoveredFromCorrupt).toBe(true);
     expect(loaded.corruptBackupPath).toBeTruthy();
-    expect(loaded.workspace.boards).toHaveLength(1);
+    expect(loaded.workspace.boards).toHaveLength(2);
 
     const backupContent = await fs.readFile(loaded.corruptBackupPath!, 'utf-8');
     expect(backupContent).toBe('{ broken json');
@@ -207,6 +208,130 @@ describe('LocalStorageService', () => {
       const loaded = await service.loadWorkspace();
       expect(loaded.revision).toBe(imported.revision);
       expect(loaded.workspace.boards[0].name).toBe('Imported Board');
+    }
+  });
+
+  it('performs automatic catch-up daily rollover on load and via rolloverDailyIfNeeded when local date advances', async () => {
+    const dir = await makeTempDir();
+    const service = new LocalStorageService(dir);
+
+    const day1 = new Date(2026, 11, 23, 18, 0, 0);
+    const initial = await service.loadWorkspace(day1);
+    expect(initial.workspace.daily?.activeDate).toBe('2026-12-23');
+
+    // Check off two daily subtasks on Day 1
+    const updatedBoards = initial.workspace.boards.map((board) =>
+      board.kind === 'daily'
+        ? {
+            ...board,
+            majorTasks: board.majorTasks.map((mt, idx) =>
+              idx === 0
+                ? {
+                    ...mt,
+                    subtasks: mt.subtasks.map((st) => ({ ...st, completed: true }))
+                  }
+                : mt
+            )
+          }
+        : board
+    );
+    await service.saveWorkspace({ ...initial.workspace, boards: updatedBoards });
+
+    // Reopen on Day 3 (skipping Day 2) -> catch-up rollover archives Day 1 only
+    const day3 = new Date(2026, 11, 25, 9, 0, 0);
+    const loadedDay3 = await service.loadWorkspace(day3);
+    expect(loadedDay3.workspace.daily?.activeDate).toBe('2026-12-25');
+    expect(loadedDay3.workspace.daily?.records).toHaveLength(1);
+    expect(loadedDay3.workspace.daily?.records[0].date).toBe('2026-12-23');
+    expect(loadedDay3.workspace.daily?.records[0].completed).toBe(1);
+
+    const dailyOnDay3 = loadedDay3.workspace.boards.find((b) => b.kind === 'daily')!;
+    expect(dailyOnDay3.majorTasks[0].subtasks[0].completed).toBe(false);
+
+    // Same-day rolloverDailyIfNeeded is a no-op
+    const sameDayCheck = await service.rolloverDailyIfNeeded(new Date(2026, 11, 25, 22, 0, 0));
+    expect(sameDayCheck.rolledOver).toBe(false);
+
+    // Next midnight triggers rolloverDailyIfNeeded and persists to disk
+    const day4Check = await service.rolloverDailyIfNeeded(new Date(2026, 11, 26, 0, 0, 5));
+    expect(day4Check.rolledOver).toBe(true);
+    expect(day4Check.workspace.daily?.activeDate).toBe('2026-12-26');
+    expect(day4Check.workspace.daily?.records).toHaveLength(2);
+    expect(day4Check.workspace.daily?.records[1].date).toBe('2026-12-25');
+  });
+
+  it('rolls over older daily state on backup import, upgrades legacy files deterministically, and respects persistMutations: false', async () => {
+    const dir = await makeTempDir();
+    const service = new LocalStorageService(dir);
+
+    // 1. Legacy workspace without daily field uses injected clock and persists upgraded payload
+    const legacy = {
+      schemaVersion: 1,
+      activeBoardId: 'legacy-1',
+      theme: 'dark',
+      boards: [
+        {
+          id: 'legacy-1',
+          name: 'Legacy Board',
+          createdAt: '2025-10-01T00:00:00.000Z',
+          updatedAt: '2025-10-01T00:00:00.000Z',
+          majorTasks: []
+        }
+      ]
+    };
+    await fs.writeFile(service.getWorkspaceFilePath(), JSON.stringify(legacy), 'utf-8');
+    const dayA = new Date(2026, 11, 20, 10, 0, 0);
+    expect(await service.needsPersistenceOnLoad(dayA)).toBe(true);
+
+    const loadedLegacy = await service.loadWorkspace(dayA);
+    expect(loadedLegacy.workspace.daily?.activeDate).toBe('2026-12-20');
+    // Persisted immediately, so next read on same day needs no persistence and baseRevision matches
+    expect(await service.needsPersistenceOnLoad(dayA)).toBe(false);
+    const saved = await service.saveWorkspace(
+      { ...loadedLegacy.workspace, theme: 'light' },
+      { baseRevision: loadedLegacy.revision }
+    );
+    expect(saved.ok).toBe(true);
+
+    // 2. persistMutations: false computes rollover in memory without mutating disk
+    const dayB = new Date(2026, 11, 21, 9, 0, 0);
+    expect(await service.needsPersistenceOnLoad(dayB)).toBe(true);
+    const dryLoad = await service.loadWorkspace(dayB, { persistMutations: false });
+    expect(dryLoad.rolledOver).toBe(true);
+    expect(dryLoad.workspace.daily?.activeDate).toBe('2026-12-21');
+    const rawOnDisk = JSON.parse(await fs.readFile(service.getWorkspaceFilePath(), 'utf-8'));
+    expect(rawOnDisk.daily.activeDate).toBe('2026-12-20');
+
+    // 3. Importing an old-date backup automatically rolls over to the import date
+    const exportPath = join(dir, 'old-date-backup.json');
+    const oldDailyBoards = loadedLegacy.workspace.boards.map((board) =>
+      board.kind === 'daily'
+        ? {
+            ...board,
+            majorTasks: board.majorTasks.map((mt, idx) =>
+              idx === 0
+                ? { ...mt, subtasks: mt.subtasks.map((st) => ({ ...st, completed: true })) }
+                : mt
+            )
+          }
+        : board
+    );
+    await service.exportBackupToFile(exportPath, {
+      ...loadedLegacy.workspace,
+      boards: oldDailyBoards,
+      daily: { activeDate: '2026-12-18', records: [] }
+    });
+
+    const importDay = new Date(2026, 11, 25, 14, 0, 0);
+    const imported = await service.importBackupFromFile(exportPath, 'dark', importDay);
+    expect(imported.ok).toBe(true);
+    if (imported.ok) {
+      expect(imported.workspace.daily?.activeDate).toBe('2026-12-25');
+      expect(imported.workspace.daily?.records).toHaveLength(1);
+      expect(imported.workspace.daily?.records[0].date).toBe('2026-12-18');
+      expect(imported.workspace.daily?.records[0].completed).toBe(1);
+      const dailyAfter = imported.workspace.boards.find((b) => b.kind === 'daily')!;
+      expect(dailyAfter.majorTasks[0].subtasks[0].completed).toBe(false);
     }
   });
 });

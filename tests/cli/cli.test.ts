@@ -37,7 +37,7 @@ interface CliResult {
 async function runCliCapture(
   configRoot: string,
   argv: string[],
-  options: { json?: boolean; extraEnv?: NodeJS.ProcessEnv } = {}
+  options: { json?: boolean; extraEnv?: NodeJS.ProcessEnv; lockTimeoutMs?: number } = {}
 ): Promise<CliResult> {
   let stdout = '';
   let stderr = '';
@@ -53,7 +53,7 @@ async function runCliCapture(
     cwd: process.cwd(),
     connectTimeoutMs: 400,
     responseTimeoutMs: 10_000,
-    lockTimeoutMs: 3000
+    lockTimeoutMs: options.lockTimeoutMs ?? 3000
   });
   let json: any = null;
   try {
@@ -103,7 +103,7 @@ describe('TODOGraph CLI (offline)', () => {
     expect(status.json.data.mode).toBe('offline');
     expect(status.json.data.configRoot).toBe(resolve(configRoot));
     expect(status.json.data.dataDir).toBe(resolve(configRoot));
-    expect(status.json.data.boardCount).toBe(1);
+    expect(status.json.data.boardCount).toBe(2);
     expect(status.json.snapshotId).toBeUndefined();
 
     const createdBoard = await runCliCapture(configRoot, ['board', 'create', 'CLI Board']);
@@ -117,7 +117,7 @@ describe('TODOGraph CLI (offline)', () => {
 
     const boardList = await runCliCapture(configRoot, ['board', 'list']);
     expect(boardList.code).toBe(0);
-    expect(boardList.json.data.boards).toHaveLength(2);
+    expect(boardList.json.data.boards).toHaveLength(3);
     expect(boardList.json.data.boards.find((b: any) => b.id === boardId)).toMatchObject({
       name: 'CLI Board',
       active: true,
@@ -364,7 +364,7 @@ describe('TODOGraph CLI (offline)', () => {
     const listed = await runCliCapture(configRoot, ['board', 'list']);
     expect(listed.code).toBe(0);
     const boards = listed.json.data.boards as Array<{ id: string; active: boolean }>;
-    expect(boards).toHaveLength(1);
+    expect(boards).toHaveLength(2);
     const activeBoard = boards.find((board) => board.active)!;
     const deleted = await runCliCapture(configRoot, [
       'board',
@@ -376,7 +376,7 @@ describe('TODOGraph CLI (offline)', () => {
     expect(deleted.json.ok).toBe(false);
     expect(deleted.json.error.code).toBe('GUARD_BLOCKED');
     const after = await runCliCapture(configRoot, ['board', 'list']);
-    expect(after.json.data.boards).toHaveLength(1);
+    expect(after.json.data.boards).toHaveLength(2);
   });
 
   it('discovers custom dataDir from app-config.json and honors --data-dir / TODOGRAPH_USER_DATA_DIR overrides', async () => {
@@ -734,6 +734,199 @@ describe('TODOGraph CLI (offline)', () => {
       await lock.release();
     }
   });
+  it('supports offline daily show/history/stats, --board daily check-offs, locked rollover catch-up, and major task archive lifecycle', async () => {
+    const configRoot = await makeTempDir('todograph-cli-daily-archive-');
+
+    // 1. Daily board inspection and check-off via --board daily
+    const dailyShow = await runCliCapture(configRoot, ['daily', 'show']);
+    expect(dailyShow.code).toBe(0);
+    expect(dailyShow.json.mode).toBe('offline');
+    expect(dailyShow.json.data.majorTasks).toHaveLength(4);
+    expect(dailyShow.json.data.progress.total).toBe(9);
+    expect(dailyShow.json.data.progress.completed).toBe(0);
+
+    // Deleting built-in daily board returns GUARD_BLOCKED immediately even without --confirm
+    const delDailyNoConfirm = await runCliCapture(configRoot, ['board', 'delete', 'daily']);
+    expect(delDailyNoConfirm.code).toBe(4);
+    expect(delDailyNoConfirm.json.error.code).toBe('GUARD_BLOCKED');
+
+    const toggledDaily = await runCliCapture(configRoot, [
+      'sub',
+      'toggle',
+      '喝水',
+      '早上',
+      '--board',
+      'daily'
+    ]);
+    expect(toggledDaily.code).toBe(0);
+    expect(toggledDaily.json.data.completed).toBe(true);
+
+    // 2. Simulate an older activeDate on disk to test automatic rollover catch-up on CLI read
+    const service = new LocalStorageService(configRoot);
+    const current = await service.loadWorkspace();
+    await service.saveWorkspace({
+      ...current.workspace,
+      daily: {
+        activeDate: '2025-12-01',
+        records: []
+      }
+    });
+
+    // Offline read-only command that needs rollover MUST honor workspace.lock
+    const heldLock = await acquireWorkspaceLock(join(configRoot, 'workspace.lock'), {
+      operation: 'test-holder',
+      timeoutMs: 1000
+    });
+    try {
+      const blockedByLock = await runCliCapture(configRoot, ['daily', 'show'], {
+        lockTimeoutMs: 150
+      });
+      expect(blockedByLock.code).toBe(5);
+      expect(blockedByLock.json.error.code).toBe('LOCK_TIMEOUT');
+    } finally {
+      await heldLock.release();
+    }
+
+    const afterRollover = await runCliCapture(configRoot, ['daily', 'show']);
+    expect(afterRollover.code).toBe(0);
+    expect(afterRollover.json.data.date).not.toBe('2025-12-01');
+    expect(afterRollover.json.data.progress.completed).toBe(0);
+
+    const historyList = await runCliCapture(configRoot, ['daily', 'history', '--limit', '7']);
+    expect(historyList.code).toBe(0);
+    expect(historyList.json.data.totalRecords).toBe(1);
+    expect(historyList.json.data.records[0].date).toBe('2025-12-01');
+    expect(historyList.json.data.records[0].completed).toBe(1);
+
+    const historyDay = await runCliCapture(configRoot, ['daily', 'history', '2025-12-01']);
+    expect(historyDay.code).toBe(0);
+    expect(historyDay.json.data.record.date).toBe('2025-12-01');
+
+    const missingDay = await runCliCapture(configRoot, ['daily', 'history', '2025-01-01']);
+    expect(missingDay.code).toBe(3);
+    expect(missingDay.json.error.code).toBe('SNAPSHOT_NOT_FOUND');
+
+    const dailyStats = await runCliCapture(configRoot, ['daily', 'stats', '--range', 'all']);
+    expect(dailyStats.code).toBe(0);
+    expect(dailyStats.json.data.stats.recordedDays).toBe(1);
+    expect(dailyStats.json.data.stats.taskStats.length).toBeGreaterThanOrEqual(4);
+
+    // 3. Major task archiving on a normal board (100% completion gate, unarchive, timeline, delete --confirm)
+    const createdBoard = await runCliCapture(configRoot, ['board', 'create', 'Main Board']);
+    expect(createdBoard.code).toBe(0);
+    const addedMajor = await runCliCapture(configRoot, [
+      'task',
+      'add',
+      'Milestone A',
+      '--board',
+      'Main Board'
+    ]);
+    expect(addedMajor.code).toBe(0);
+
+    // Incomplete task archive is rejected with GUARD_BLOCKED (exit 4)
+    const blockedArchive = await runCliCapture(configRoot, [
+      'task',
+      'archive',
+      'Milestone A',
+      '--board',
+      'Main Board'
+    ]);
+    expect(blockedArchive.code).toBe(4);
+    expect(blockedArchive.json.error.code).toBe('GUARD_BLOCKED');
+
+    // Complete task, dry-run archive, then real archive
+    const completed = await runCliCapture(configRoot, [
+      'task',
+      'toggle',
+      'Milestone A',
+      '--board',
+      'Main Board'
+    ]);
+    expect(completed.code).toBe(0);
+
+    const dryArchive = await runCliCapture(configRoot, [
+      'task',
+      'archive',
+      'Milestone A',
+      '--board',
+      'Main Board',
+      '--dry-run'
+    ]);
+    expect(dryArchive.code).toBe(0);
+    expect(dryArchive.json.dryRun).toBe(true);
+
+    const archived = await runCliCapture(configRoot, [
+      'task',
+      'archive',
+      'Milestone A',
+      '--board',
+      'Main Board'
+    ]);
+    expect(archived.code).toBe(0);
+    expect(archived.json.data.archivedTask.title).toBe('Milestone A');
+
+    const timeline = await runCliCapture(configRoot, [
+      'task',
+      'archived',
+      '--board',
+      'Main Board'
+    ]);
+    expect(timeline.code).toBe(0);
+    expect(timeline.json.data.timeline.totalCount).toBe(1);
+
+    const allTimeline = await runCliCapture(configRoot, ['task', 'archived', '--all']);
+    expect(allTimeline.code).toBe(0);
+    expect(allTimeline.json.data.timeline.totalCount).toBe(1);
+
+    // Unarchive then re-archive, then test delete confirmation guard
+    const unarchived = await runCliCapture(configRoot, [
+      'task',
+      'unarchive',
+      'Milestone A',
+      '--board',
+      'Main Board'
+    ]);
+    expect(unarchived.code).toBe(0);
+
+    const rearchived = await runCliCapture(configRoot, [
+      'task',
+      'archive',
+      'Milestone A',
+      '--board',
+      'Main Board'
+    ]);
+    expect(rearchived.code).toBe(0);
+
+    const deleteNoConfirm = await runCliCapture(configRoot, [
+      'task',
+      'archived-delete',
+      'Milestone A',
+      '--board',
+      'Main Board'
+    ]);
+    expect(deleteNoConfirm.code).toBe(4);
+    expect(deleteNoConfirm.json.error.code).toBe('CONFIRM_REQUIRED');
+    expect(deleteNoConfirm.json.error.preview.kind).toBe('archived_major_task');
+
+    const deleteConfirmed = await runCliCapture(configRoot, [
+      'task',
+      'archived-delete',
+      'Milestone A',
+      '--board',
+      'Main Board',
+      '--confirm'
+    ]);
+    expect(deleteConfirmed.code).toBe(0);
+
+    const timelineEmpty = await runCliCapture(configRoot, [
+      'task',
+      'archived',
+      '--board',
+      'Main Board'
+    ]);
+    expect(timelineEmpty.code).toBe(0);
+    expect(timelineEmpty.json.data.timeline.totalCount).toBe(0);
+  });
 });
 
 describe('TODOGraph CLI (live)', () => {
@@ -875,5 +1068,91 @@ describe('TODOGraph CLI (live)', () => {
     expect(status.code).toBe(0);
     expect(status.json.mode).toBe('offline');
     await expect(fs.access(runtimePath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('notifies live host commit listeners when a read-only CLI command triggers daily rollover and supports live task archiving', async () => {
+    const configRoot = await makeTempDir('todograph-cli-live-daily-');
+    const { service, committed } = await startLiveServer(configRoot);
+
+    // Check off a daily subtask in live mode
+    const toggled = await runCliCapture(configRoot, [
+      'sub',
+      'toggle',
+      '喝水',
+      '早上',
+      '--board',
+      'daily'
+    ]);
+    expect(toggled.code).toBe(0);
+    expect(toggled.json.mode).toBe('live');
+    expect(committed).toHaveLength(1);
+
+    // Simulate previous activeDate on disk so the next live read-only command triggers catch-up rollover
+    const loaded = await service.loadWorkspace();
+    await service.saveWorkspace({
+      ...loaded.workspace,
+      daily: {
+        activeDate: '2025-12-01',
+        records: []
+      }
+    });
+
+    const beforeCount = committed.length;
+    const liveShow = await runCliCapture(configRoot, ['daily', 'show']);
+    expect(liveShow.code).toBe(0);
+    expect(liveShow.json.mode).toBe('live');
+    expect(liveShow.json.data.date).not.toBe('2025-12-01');
+    expect(liveShow.json.data.progress.completed).toBe(0);
+
+    // Crucial: even though `daily show` is read-only, the live host MUST notify
+    // desktop listeners so the renderer & tray stay synced with the rolled-over revision.
+    expect(committed).toHaveLength(beforeCount + 1);
+    expect(committed[committed.length - 1].op).toBe('daily.rollover');
+    expect(committed[committed.length - 1].revision).toBe(liveShow.json.revision);
+
+    // Live major task archive & unarchive lifecycle
+    const createdBoard = await runCliCapture(configRoot, ['board', 'create', 'Live Archive Board']);
+    expect(createdBoard.code).toBe(0);
+    expect(createdBoard.json.mode).toBe('live');
+
+    const added = await runCliCapture(configRoot, [
+      'task',
+      'add',
+      'Ship Release',
+      '--board',
+      'Live Archive Board'
+    ]);
+    expect(added.code).toBe(0);
+
+    const done = await runCliCapture(configRoot, [
+      'task',
+      'toggle',
+      'Ship Release',
+      '--board',
+      'Live Archive Board'
+    ]);
+    expect(done.code).toBe(0);
+
+    const archived = await runCliCapture(configRoot, [
+      'task',
+      'archive',
+      'Ship Release',
+      '--board',
+      'Live Archive Board'
+    ]);
+    expect(archived.code).toBe(0);
+    expect(archived.json.mode).toBe('live');
+    expect(committed[committed.length - 1].op).toBe('task.archive');
+
+    const unarchived = await runCliCapture(configRoot, [
+      'task',
+      'unarchive',
+      'Ship Release',
+      '--board',
+      'Live Archive Board'
+    ]);
+    expect(unarchived.code).toBe(0);
+    expect(unarchived.json.mode).toBe('live');
+    expect(committed[committed.length - 1].op).toBe('task.unarchive');
   });
 });

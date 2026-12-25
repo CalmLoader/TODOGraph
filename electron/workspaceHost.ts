@@ -63,6 +63,12 @@ export interface ExecuteCommandOptions {
   /** Clock override for deterministic timestamps (tests). */
   now?: () => Date;
   /**
+   * Whether load-time persistence (initial starter, legacy upgrade, daily
+   * rollover) may write to disk. Defaults to `true`; lock-free offline reads
+   * pass `false` so disk writes never occur without `workspace.lock`.
+   */
+  allowLoadWrite?: boolean;
+  /**
    * Invoked inside the storage exclusive queue right after a write/restore
    * commits to disk, ensuring listeners receive exact `(workspace, revision)`
    * pairs in strict commit order.
@@ -129,9 +135,13 @@ export async function executeCommandWithPersistence(
   const mode = options.mode;
   try {
     return await service.runExclusive(async () => {
+      const nowDate = options.now ? options.now() : new Date();
+      const allowLoadWrite = options.allowLoadWrite ?? true;
       let loaded: Awaited<ReturnType<LocalStorageService['loadWorkspaceExclusive']>>;
       try {
-        loaded = await service.loadWorkspaceExclusive();
+        loaded = await service.loadWorkspaceExclusive(nowDate, {
+          persistMutations: allowLoadWrite
+        });
       } catch (error) {
         return failure(mode, undefined, {
           code: 'IO_ERROR',
@@ -141,13 +151,15 @@ export async function executeCommandWithPersistence(
 
       const currentWorkspace = loaded.workspace;
       const currentRevision = loaded.revision;
+      const rolledOverOnLoad = Boolean(loaded.rolledOver && allowLoadWrite);
+      let committedNotified = false;
       const request = options.request;
       const op = request.op === 'info' ? 'status' : request.op;
       const params: Record<string, unknown> =
         request.params && typeof request.params === 'object' ? request.params : {};
-      const nowDate = options.now ? options.now() : new Date();
       const nowIso = nowDate.toISOString();
 
+      try {
       if (op === 'snapshot.list') {
         try {
           const snapshots = await listSnapshots(options.dataDir);
@@ -258,6 +270,7 @@ export async function executeCommandWithPersistence(
 
         const data = restoreResult.data;
         if (data.changed && options.onCommitted) {
+          committedNotified = true;
           try {
             await options.onCommitted({
               workspace: data.workspace,
@@ -371,6 +384,7 @@ export async function executeCommandWithPersistence(
       }
 
       if (options.onCommitted) {
+        committedNotified = true;
         try {
           await options.onCommitted({
             workspace: outcome.workspace,
@@ -384,6 +398,19 @@ export async function executeCommandWithPersistence(
       }
 
       return success(mode, saveResult.revision, outcome.data, { snapshotId });
+      } finally {
+        if (rolledOverOnLoad && !committedNotified && options.onCommitted) {
+          try {
+            await options.onCommitted({
+              workspace: currentWorkspace,
+              revision: currentRevision,
+              op: 'daily.rollover'
+            });
+          } catch {
+            // A push failure must not fail the already-committed rollover.
+          }
+        }
+      }
     });
   } catch (error) {
     return failure(mode, undefined, {

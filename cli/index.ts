@@ -161,7 +161,7 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
     if (liveResponse) {
       response = liveResponse;
     } else {
-      const runOffline = async (): Promise<CommandEnvelope> => {
+      const runOffline = async (allowLoadWrite: boolean): Promise<CommandEnvelope> => {
         // The desktop app may have just started while we were checking.
         const retriedLive = await runLiveAttempt();
         if (retriedLive) return retriedLive;
@@ -169,20 +169,26 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
         return executeCommandWithPersistence(service, {
           dataDir: config.dataDir,
           mode: 'offline',
-          request
+          request,
+          allowLoadWrite
         });
       };
 
-      if (isWriteCommand(request.op)) {
+      const needsLock =
+        isWriteCommand(request.op) ||
+        (await new LocalStorageService(config.dataDir).needsPersistenceOnLoad());
+
+      if (needsLock) {
         response = await withWorkspaceLock(
           join(config.dataDir, 'workspace.lock'),
           { operation: `cli:${request.op}`, timeoutMs: io.lockTimeoutMs ?? 3000 },
-          runOffline
+          () => runOffline(true)
         );
       } else {
-        // Read-only commands do not take the workspace write lock; atomic
-        // renames make reading a consistent snapshot safe without blocking.
-        response = await runOffline();
+        // Read-only commands without load-time mutations do not take the
+        // workspace write lock; `allowLoadWrite: false` guarantees no disk
+        // write can occur if the file changes concurrently.
+        response = await runOffline(false);
       }
     }
   } catch (error) {

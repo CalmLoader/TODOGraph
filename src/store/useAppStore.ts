@@ -10,8 +10,13 @@ import {
   generateEntityId
 } from '../domain/copy';
 import {
+  getDailyBoard,
+  isDailyBoard
+} from '../domain/daily';
+import {
   getActiveBoard,
   getActiveBoards,
+  getActiveNormalBoards,
   getArchivedBoards,
   type OperationResult
 } from '../domain/operations';
@@ -32,7 +37,13 @@ import {
 } from '../domain/types';
 import { createStarterWorkspace } from '../domain/validation';
 
-export { getActiveBoard, getActiveBoards, getArchivedBoards } from '../domain/operations';
+export {
+  getActiveBoard,
+  getActiveBoards,
+  getActiveNormalBoards,
+  getArchivedBoards
+} from '../domain/operations';
+export { getDailyBoard, isDailyBoard } from '../domain/daily';
 
 function generateId(prefix: string): string {
   return generateEntityId(prefix);
@@ -95,7 +106,16 @@ export type PendingDeleteState =
       name: string;
       majorTaskCount: number;
       archived: boolean;
+    }
+  | {
+      kind: 'archivedMajor';
+      boardId: string;
+      archivedTaskId: string;
+      title: string;
+      subtaskCount: number;
     };
+
+export type ArchiveCenterTab = 'daily' | 'timeline' | 'boards';
 
 export type SettingsTab = 'display' | 'storage' | 'ai' | 'cli';
 
@@ -134,6 +154,8 @@ export interface AppStoreState {
   fitViewSeq: number;
   isAiSettingsOpen: boolean;
   isArchivedBoardsOpen: boolean;
+  archiveCenterTab: ArchiveCenterTab;
+  archiveTimelineBoardId: string | 'all';
   aiLoading: boolean;
   aiLoadingMajorTaskId: string | null;
   aiPreview: AiPreviewState | null;
@@ -183,12 +205,23 @@ export interface AppStoreState {
   archiveBoard: (boardId: string) => void;
   unarchiveBoard: (boardId: string, switchTo?: boolean) => void;
   openArchivedBoards: () => void;
+  openArchiveCenter: (tab?: ArchiveCenterTab, boardId?: string | 'all') => void;
+  setArchiveCenterTab: (tab: ArchiveCenterTab) => void;
+  setArchiveTimelineBoardId: (boardId: string | 'all') => void;
   closeArchivedBoards: () => void;
+
+  switchToDailyBoard: () => void;
+  toggleDailyMajorTaskCompleted: (majorTaskId: string) => void;
+  toggleDailySubtaskCompleted: (majorTaskId: string, subtaskId: string) => void;
 
   addMajorTask: (title: string, customPosition?: Point) => string | null;
   renameMajorTask: (majorTaskId: string, title: string) => void;
   deleteMajorTask: (majorTaskId: string) => void;
   requestDeleteMajorTask: (majorTaskId: string) => void;
+  archiveMajorTask: (majorTaskId: string) => boolean;
+  unarchiveMajorTask: (boardId: string, archivedTaskId: string) => boolean;
+  deleteArchivedMajorTask: (boardId: string, archivedTaskId: string) => void;
+  requestDeleteArchivedMajorTask: (boardId: string, archivedTaskId: string) => void;
   reorderMajorTasks: (
     sourceId: string,
     targetId: string,
@@ -440,6 +473,8 @@ export function createAppStore(
       fitViewSeq: 0,
       isAiSettingsOpen: false,
       isArchivedBoardsOpen: false,
+      archiveCenterTab: 'daily',
+      archiveTimelineBoardId: 'all',
       aiLoading: false,
       aiLoadingMajorTaskId: null,
       aiPreview: null,
@@ -500,13 +535,26 @@ export function createAppStore(
       syncExternalWorkspace: (update) => {
         const hadPendingLocal =
           pendingWorkspace !== null || saveTimer !== null || saveInFlight !== null;
-        adoptServerWorkspace(update.workspace, update.revision, {
-          hoveredMajorTaskId: null,
-          focusRequest: null,
-          pendingDelete: null,
-          copyDialog: null,
-          fitViewSeq: get().fitViewSeq + 1
-        });
+        const isDailyRollover =
+          update.source === 'daily-rollover' || update.op === 'daily.rollover';
+        const currentActiveBoard = getActiveBoard(get().workspace);
+        const keepNormalBoardViewport =
+          isDailyRollover &&
+          !isDailyBoard(currentActiveBoard) &&
+          update.workspace.activeBoardId === currentActiveBoard.id;
+        adoptServerWorkspace(
+          update.workspace,
+          update.revision,
+          keepNormalBoardViewport
+            ? undefined
+            : {
+                hoveredMajorTaskId: null,
+                focusRequest: null,
+                pendingDelete: null,
+                copyDialog: null,
+                fitViewSeq: get().fitViewSeq + 1
+              }
+        );
         if (hadPendingLocal) {
           get().showNotice(
             'warning',
@@ -516,6 +564,11 @@ export function createAppStore(
           get().showNotice(
             'warning',
             'CLI 已回滚或恢复工作区，画布已同步为该版本。如需回到之前的状态，可在快照中恢复。'
+          );
+        } else if (update.source === 'daily-rollover' || update.op === 'daily.rollover') {
+          get().showNotice(
+            'info',
+            '已进入新的一天，昨日每日看板已自动归档并开启今日全新清单。'
           );
         }
       },
@@ -681,9 +734,9 @@ export function createAppStore(
       requestDeleteBoard: (boardId: string) => {
         const current = get().workspace;
         const target = current.boards.find((b) => b.id === boardId);
-        if (!target) return;
-        const activeBoards = current.boards.filter((b) => !b.archived);
-        if (!target.archived && activeBoards.length <= 1) return;
+        if (!target || isDailyBoard(target)) return;
+        const activeNormalBoards = getActiveNormalBoards(current);
+        if (!target.archived && activeNormalBoards.length <= 1) return;
         set({
           pendingDelete: {
             kind: 'board',
@@ -732,8 +785,116 @@ export function createAppStore(
         get().showNotice('success', `已恢复看板「${target.name}」。`);
       },
 
-      openArchivedBoards: () => set({ isArchivedBoardsOpen: true }),
+      openArchivedBoards: () =>
+        set({ isArchivedBoardsOpen: true, archiveCenterTab: 'boards' }),
+      openArchiveCenter: (tab = 'daily', boardId) => {
+        const activeBoard = getActiveBoard(get().workspace);
+        const resolvedBoardId =
+          boardId ?? (isDailyBoard(activeBoard) ? 'all' : activeBoard.id);
+        set({
+          isArchivedBoardsOpen: true,
+          archiveCenterTab: tab,
+          archiveTimelineBoardId: resolvedBoardId
+        });
+      },
+      setArchiveCenterTab: (tab: ArchiveCenterTab) => set({ archiveCenterTab: tab }),
+      setArchiveTimelineBoardId: (boardId: string | 'all') =>
+        set({ archiveTimelineBoardId: boardId }),
       closeArchivedBoards: () => set({ isArchivedBoardsOpen: false }),
+
+      switchToDailyBoard: () => {
+        const current = get().workspace;
+        const daily = getDailyBoard(current);
+        if (!daily || current.activeBoardId === daily.id) return;
+        applyResult(ops.switchBoard(current, { boardId: daily.id }), {
+          hoveredMajorTaskId: null,
+          fitViewSeq: get().fitViewSeq + 1
+        });
+      },
+
+      toggleDailyMajorTaskCompleted: (majorTaskId: string) => {
+        const current = get().workspace;
+        const daily = getDailyBoard(current);
+        if (!daily) return;
+        applyResult(
+          ops.toggleMajorTaskCompleted(current, { boardId: daily.id, majorTaskId })
+        );
+      },
+
+      toggleDailySubtaskCompleted: (majorTaskId: string, subtaskId: string) => {
+        const current = get().workspace;
+        const daily = getDailyBoard(current);
+        if (!daily) return;
+        applyResult(
+          ops.toggleSubtaskCompleted(current, {
+            boardId: daily.id,
+            majorTaskId,
+            subtaskId
+          })
+        );
+      },
+
+      archiveMajorTask: (majorTaskId: string) => {
+        const current = get().workspace;
+        const result = ops.archiveMajorTask(current, { majorTaskId });
+        if (!result.ok) {
+          get().showNotice('warning', result.message);
+          return false;
+        }
+        set({
+          workspace: result.workspace,
+          ...(get().hoveredMajorTaskId === majorTaskId ? { hoveredMajorTaskId: null } : {})
+        });
+        scheduleSave(result.workspace);
+        get().showNotice(
+          'success',
+          `已归档大任务「${result.data.archivedTask.title}」，可在本看板时间线查看或恢复。`
+        );
+        return true;
+      },
+
+      unarchiveMajorTask: (boardId: string, archivedTaskId: string) => {
+        const current = get().workspace;
+        const result = ops.unarchiveMajorTask(current, { boardId, archivedTaskId });
+        if (!result.ok) {
+          get().showNotice('warning', result.message);
+          return false;
+        }
+        set({
+          workspace: result.workspace,
+          ...(current.activeBoardId === boardId ? { fitViewSeq: get().fitViewSeq + 1 } : {})
+        });
+        scheduleSave(result.workspace);
+        get().showNotice('success', '已将该大任务恢复到画布。');
+        return true;
+      },
+
+      deleteArchivedMajorTask: (boardId: string, archivedTaskId: string) => {
+        const result = ops.deleteArchivedMajorTask(get().workspace, {
+          boardId,
+          archivedTaskId
+        });
+        if (!result.ok) return;
+        applyResult(result);
+        get().showNotice('info', `已永久删除归档大任务「${result.data.title}」。`);
+      },
+
+      requestDeleteArchivedMajorTask: (boardId: string, archivedTaskId: string) => {
+        const board = get().workspace.boards.find((b) => b.id === boardId);
+        const target = (board?.archivedMajorTasks ?? []).find(
+          (item) => item.id === archivedTaskId
+        );
+        if (!board || !target) return;
+        set({
+          pendingDelete: {
+            kind: 'archivedMajor',
+            boardId: board.id,
+            archivedTaskId: target.id,
+            title: target.title,
+            subtaskCount: target.subtasks.length
+          }
+        });
+      },
 
       addMajorTask: (title: string, customPosition?: Point) => {
         const result = applyResult(
@@ -879,6 +1040,8 @@ export function createAppStore(
           get().deleteSubtask(pending.majorTaskId, pending.subtaskId);
         } else if (pending.kind === 'board') {
           get().deleteBoard(pending.boardId);
+        } else if (pending.kind === 'archivedMajor') {
+          get().deleteArchivedMajorTask(pending.boardId, pending.archivedTaskId);
         } else {
           get().deleteIdea(pending.ideaId);
         }
@@ -1262,6 +1425,7 @@ export function createAppStore(
 
           const activeBoard = getActiveBoard(get().workspace);
           const baseColorCount = activeBoard.majorTasks.length;
+          const createdAt = new Date().toISOString();
 
           const incoming: MajorTask[] = selectedItems.map((item, idx) => ({
             id: generateId('major'),
@@ -1270,6 +1434,7 @@ export function createAppStore(
             completed: false,
             collapsed: false,
             position: { x: 0, y: 0 },
+            createdAt,
             subtasks: item.subtasks
               .filter((st) => st.selected)
               .map((st) => ({
@@ -1307,7 +1472,7 @@ export function createAppStore(
             ...board,
             majorTasks: board.majorTasks.map((mt) => {
               if (mt.id !== preview.majorTaskId) return mt;
-              let working: MajorTask = { ...mt, collapsed: false };
+              let working: MajorTask = { ...mt, collapsed: false, completedAt: undefined };
               for (const sub of selectedSubs) {
                 const pos = computeNewSubtaskPosition(working, {
                   subtaskCardWidth: get().workspace.subtaskCardWidth

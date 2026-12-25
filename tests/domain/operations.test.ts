@@ -130,7 +130,7 @@ describe('board operations', () => {
     expect(deleted.ok).toBe(true);
     if (deleted.ok) {
       expect(deleted.workspace.activeBoardId).toBe('b2');
-      expect(deleted.workspace.boards.map((b) => b.id)).toEqual(['b2']);
+      expect(ops.getActiveNormalBoards(deleted.workspace).map((b) => b.id)).toEqual(['b2']);
     }
   });
 
@@ -158,7 +158,7 @@ describe('board operations', () => {
     if (!lastArchived.ok) return;
     expect(lastArchived.data.replacementBoardId).toBe('board-op-1');
     expect(lastArchived.workspace.activeBoardId).toBe('board-op-1');
-    expect(lastArchived.workspace.boards).toHaveLength(2);
+    expect(lastArchived.workspace.boards.filter((b) => b.kind !== 'daily')).toHaveLength(2);
     const replacement = lastArchived.workspace.boards.find((b) => b.id === 'board-op-1')!;
     expect(replacement.name).toBe('新看板');
     expect(replacement.archived).toBe(false);
@@ -613,5 +613,185 @@ describe('entity resolution', () => {
     const ideaMissing = ops.resolveIdeaRef(ws, 'Missing');
     expect(ideaMissing.ok).toBe(false);
     if (!ideaMissing.ok) expect(ideaMissing.code).toBe('IDEA_NOT_FOUND');
+  });
+});
+
+describe('daily board guards and major task archiving', () => {
+  it('protects the built-in daily board from delete/archive and resolves "daily" alias', () => {
+    const ws = makeWorkspace();
+    const dailyRef = ops.resolveBoardRef(ws, 'daily');
+    expect(dailyRef.ok).toBe(true);
+    if (!dailyRef.ok) return;
+    expect(dailyRef.board.kind).toBe('daily');
+
+    const delDaily = ops.deleteBoard(ws, { boardId: dailyRef.board.id });
+    expect(delDaily.ok).toBe(false);
+    if (!delDaily.ok) expect(delDaily.code).toBe('GUARD_BLOCKED');
+
+    const archDaily = ops.archiveBoard(ws, { boardId: dailyRef.board.id });
+    expect(archDaily.ok).toBe(false);
+    if (!archDaily.ok) expect(archDaily.code).toBe('GUARD_BLOCKED');
+
+    // Complete a daily task and confirm individual task archive is still blocked on Daily Board
+    const dailyTask = dailyRef.board.majorTasks[0];
+    const doneSub = ops.setSubtaskCompleted(ws, {
+      boardId: dailyRef.board.id,
+      majorTaskId: dailyTask.id,
+      subtaskId: dailyTask.subtasks[0].id,
+      completed: true
+    });
+    expect(doneSub.ok).toBe(true);
+    if (!doneSub.ok) return;
+
+    const archTaskOnDaily = ops.archiveMajorTask(doneSub.workspace, {
+      boardId: dailyRef.board.id,
+      majorTaskId: dailyTask.id
+    });
+    expect(archTaskOnDaily.ok).toBe(false);
+    if (!archTaskOnDaily.ok) expect(archTaskOnDaily.code).toBe('GUARD_BLOCKED');
+  });
+
+  it('enforces 100% completion gate for major task archiving, records timestamps, restores and deletes', () => {
+    const ws = makeWorkspace();
+
+    // Incomplete task with subtasks -> blocked
+    const blockedSub = ops.archiveMajorTask(ws, { boardId: 'b1', majorTaskId: 'm1' });
+    expect(blockedSub.ok).toBe(false);
+    if (!blockedSub.ok) expect(blockedSub.code).toBe('GUARD_BLOCKED');
+
+    // Incomplete standalone task -> blocked
+    const blockedStandalone = ops.archiveMajorTask(ws, { boardId: 'b1', majorTaskId: 'm2' });
+    expect(blockedStandalone.ok).toBe(false);
+    if (!blockedStandalone.ok) expect(blockedStandalone.code).toBe('GUARD_BLOCKED');
+
+    // Complete remaining subtask of m1 -> records completedAt on subtask & major task
+    const completedSub = ops.setSubtaskCompleted(
+      ws,
+      { boardId: 'b1', majorTaskId: 'm1', subtaskId: 's2', completed: true },
+      { now: '2026-05-01T10:00:00.000Z' }
+    );
+    expect(completedSub.ok).toBe(true);
+    if (!completedSub.ok) return;
+    const m1AfterDone = completedSub.workspace.boards[0].majorTasks[0];
+    expect(m1AfterDone.completedAt).toBe('2026-05-01T10:00:00.000Z');
+    expect(m1AfterDone.subtasks[1].completedAt).toBe('2026-05-01T10:00:00.000Z');
+
+    // Archive m1 -> succeeds and moves to archivedMajorTasks
+    const archived = ops.archiveMajorTask(
+      completedSub.workspace,
+      { boardId: 'b1', majorTaskId: 'm1' },
+      { now: '2026-05-01T12:00:00.000Z' }
+    );
+    expect(archived.ok).toBe(true);
+    if (!archived.ok) return;
+    expect(archived.workspace.boards[0].majorTasks.map((t) => t.id)).toEqual(['m2']);
+    expect(archived.workspace.boards[0].archivedMajorTasks).toHaveLength(1);
+    expect(archived.data.archivedTask.archivedAt).toBe('2026-05-01T12:00:00.000Z');
+    expect(archived.data.archivedTask.subtasks).toHaveLength(2);
+
+    // Resolve archived ref by title
+    const resolvedArchived = ops.resolveArchivedMajorTaskRef(archived.workspace.boards[0], 'Alpha');
+    expect(resolvedArchived.ok).toBe(true);
+
+    // Unarchive restores task onto canvas with non-overlapping position
+    const restored = ops.unarchiveMajorTask(
+      archived.workspace,
+      { boardId: 'b1', archivedTaskId: 'm1' },
+      { now: '2026-05-02T09:00:00.000Z' }
+    );
+    expect(restored.ok).toBe(true);
+    if (!restored.ok) return;
+    expect(restored.workspace.boards[0].archivedMajorTasks).toHaveLength(0);
+    expect(restored.workspace.boards[0].majorTasks.map((t) => t.id)).toEqual(['m2', 'm1']);
+    const restoredM1 = restored.workspace.boards[0].majorTasks[1];
+    expect(restoredM1.subtasks.every((s) => s.completed)).toBe(true);
+
+    // Archive again then permanently delete
+    const archivedAgain = ops.archiveMajorTask(
+      restored.workspace,
+      { boardId: 'b1', majorTaskId: 'm1' },
+      { now: '2026-05-03T09:00:00.000Z' }
+    );
+    expect(archivedAgain.ok).toBe(true);
+    if (!archivedAgain.ok) return;
+
+    const deletedArchived = ops.deleteArchivedMajorTask(archivedAgain.workspace, {
+      boardId: 'b1',
+      archivedTaskId: 'm1'
+    });
+    expect(deletedArchived.ok).toBe(true);
+    if (deletedArchived.ok) {
+      expect(deletedArchived.workspace.boards[0].archivedMajorTasks).toHaveLength(0);
+      expect(deletedArchived.data.removedSubtaskCount).toBe(2);
+    }
+
+    // Complete and archive standalone major task m2
+    const doneStandalone = ops.toggleMajorTaskCompleted(
+      ws,
+      { boardId: 'b1', majorTaskId: 'm2' },
+      { now: '2026-05-04T08:00:00.000Z' }
+    );
+    expect(doneStandalone.ok).toBe(true);
+    if (!doneStandalone.ok) return;
+    expect(doneStandalone.workspace.boards[0].majorTasks[1].completedAt).toBe(
+      '2026-05-04T08:00:00.000Z'
+    );
+    const archivedStandalone = ops.archiveMajorTask(
+      doneStandalone.workspace,
+      { boardId: 'b1', majorTaskId: 'm2' },
+      { now: '2026-05-04T09:00:00.000Z' }
+    );
+    expect(archivedStandalone.ok).toBe(true);
+    if (archivedStandalone.ok) {
+      expect(archivedStandalone.workspace.boards[0].archivedMajorTasks?.[0].id).toBe('m2');
+    }
+  });
+
+  it('clears parent completedAt when unchecking a subtask and blocks unarchiving into an archived board', () => {
+    const ws = makeWorkspace();
+    const doneSub = ops.setSubtaskCompleted(
+      ws,
+      { boardId: 'b1', majorTaskId: 'm1', subtaskId: 's2', completed: true },
+      { now: '2026-05-01T10:00:00.000Z' }
+    );
+    expect(doneSub.ok).toBe(true);
+    if (!doneSub.ok) return;
+    expect(doneSub.workspace.boards[0].majorTasks[0].completedAt).toBe('2026-05-01T10:00:00.000Z');
+
+    // Unchecking a subtask clears both subtask and parent completedAt
+    const undoneSub = ops.setSubtaskCompleted(
+      doneSub.workspace,
+      { boardId: 'b1', majorTaskId: 'm1', subtaskId: 's2', completed: false },
+      { now: '2026-05-01T10:05:00.000Z' }
+    );
+    expect(undoneSub.ok).toBe(true);
+    if (!undoneSub.ok) return;
+    expect(undoneSub.workspace.boards[0].majorTasks[0].completed).toBe(false);
+    expect(undoneSub.workspace.boards[0].majorTasks[0].completedAt).toBeUndefined();
+    expect(undoneSub.workspace.boards[0].majorTasks[0].subtasks[1].completedAt).toBeUndefined();
+
+    // Archive m1, add a second normal board so b1 can be archived, then verify unarchiveMajorTask is blocked
+    const archivedTask = ops.archiveMajorTask(
+      doneSub.workspace,
+      { boardId: 'b1', majorTaskId: 'm1' },
+      { now: '2026-05-01T11:00:00.000Z' }
+    );
+    expect(archivedTask.ok).toBe(true);
+    if (!archivedTask.ok) return;
+
+    const withSecondBoard = ops.createBoard(archivedTask.workspace, { name: 'Board 2' });
+    expect(withSecondBoard.ok).toBe(true);
+    if (!withSecondBoard.ok) return;
+
+    const archivedBoard = ops.archiveBoard(withSecondBoard.workspace, { boardId: 'b1' });
+    expect(archivedBoard.ok).toBe(true);
+    if (!archivedBoard.ok) return;
+
+    const blockedRestore = ops.unarchiveMajorTask(archivedBoard.workspace, {
+      boardId: 'b1',
+      archivedTaskId: 'm1'
+    });
+    expect(blockedRestore.ok).toBe(false);
+    if (!blockedRestore.ok) expect(blockedRestore.code).toBe('GUARD_BLOCKED');
   });
 });

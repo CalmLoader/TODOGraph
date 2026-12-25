@@ -1,15 +1,19 @@
+import { isDailyBoard, getDailyBoard } from './daily';
 import { domainError, type DomainError, type RefCandidate } from './errors';
 import {
   autoLayoutMajorTasks,
   computeNewMajorTaskPosition,
   computeNewSubtaskPosition,
+  layoutInsertedMajorTasks,
   restackBranchSubtasks,
   type LayoutOptions
 } from './layout';
+import { computeMajorTaskProgress } from './progress';
 import { generateEntityId } from './copy';
 import {
   clampSubtaskCardWidth,
   pickNextMajorTaskColor,
+  type ArchivedMajorTask,
   type Board,
   type IdeaItem,
   type MajorTask,
@@ -63,15 +67,22 @@ export function getActiveBoards(workspace: WorkspaceData): Board[] {
   return active.length > 0 ? active : workspace.boards.slice(0, 1);
 }
 
+export function getActiveNormalBoards(workspace: WorkspaceData): Board[] {
+  return workspace.boards.filter((board) => !board.archived && !isDailyBoard(board));
+}
+
 export function getArchivedBoards(workspace: WorkspaceData): Board[] {
   return workspace.boards
-    .filter((board) => Boolean(board.archived))
+    .filter((board) => Boolean(board.archived) && !isDailyBoard(board))
     .sort((a, b) => (b.archivedAt ?? b.updatedAt).localeCompare(a.archivedAt ?? a.updatedAt));
 }
 
 export function getActiveBoard(workspace: WorkspaceData): Board {
   const activeBoards = getActiveBoards(workspace);
-  return activeBoards.find((board) => board.id === workspace.activeBoardId) ?? activeBoards[0];
+  const found = activeBoards.find((board) => board.id === workspace.activeBoardId);
+  if (found) return found;
+  const normalActive = getActiveNormalBoards(workspace);
+  return normalActive[0] ?? activeBoards[0];
 }
 
 function updateBoard(
@@ -188,6 +199,10 @@ export function resolveBoardRef(
   if (!cleaned) return domainError('INVALID_ARGUMENT', 'Board reference must not be empty.');
   const matched = matchEntity(workspace.boards, cleaned, (board) => board.name);
   if (matched.exactId) return { ok: true, board: matched.exactId };
+  if (cleaned.toLowerCase() === 'daily' && matched.matches.length === 0) {
+    const daily = getDailyBoard(workspace);
+    if (daily) return { ok: true, board: daily };
+  }
   if (matched.matches.length === 0) {
     return domainError('BOARD_NOT_FOUND', `Board not found: ${cleaned}`);
   }
@@ -200,6 +215,35 @@ export function resolveBoardRef(
     return ambiguousError('Board', cleaned, candidates, candidates);
   }
   return { ok: true, board: matched.matches[0] };
+}
+
+export function resolveArchivedMajorTaskRef(
+  board: Board,
+  ref: string
+): { ok: true; archivedTask: ArchivedMajorTask } | DomainError {
+  const cleaned = typeof ref === 'string' ? ref.trim() : '';
+  if (!cleaned) {
+    return domainError('INVALID_ARGUMENT', 'Archived major task reference must not be empty.');
+  }
+  const archivedList = board.archivedMajorTasks ?? [];
+  const matched = matchEntity(archivedList, cleaned, (task) => task.title);
+  if (matched.exactId) return { ok: true, archivedTask: matched.exactId };
+  if (matched.matches.length === 0) {
+    return domainError(
+      'MAJOR_TASK_NOT_FOUND',
+      `Archived major task not found in board "${board.name}": ${cleaned}`
+    );
+  }
+  if (matched.matches.length > 1) {
+    const candidates = matched.matches.map((task) => ({
+      id: task.id,
+      title: task.title,
+      kind: 'major' as const,
+      boardId: board.id
+    }));
+    return ambiguousError('Archived major task', cleaned, candidates, candidates);
+  }
+  return { ok: true, archivedTask: matched.matches[0] };
 }
 
 export function resolveMajorTaskRef(
@@ -293,11 +337,13 @@ export function createBoard(
   const board: Board = {
     id: nextId(ctx, 'board'),
     name,
+    kind: 'normal',
     createdAt: now,
     updatedAt: now,
     archived: false,
     archivedAt: null,
-    majorTasks: []
+    majorTasks: [],
+    archivedMajorTasks: []
   };
   return finalize(
     { ...workspace, activeBoardId: board.id, boards: [...workspace.boards, board] },
@@ -348,9 +394,12 @@ export function deleteBoard(
 ): OperationResult<{ boardId: string; activeBoardId: string }> {
   const board = findBoard(workspace, params.boardId);
   if (!board) return domainError('BOARD_NOT_FOUND', `Board not found: ${params.boardId}`);
+  if (isDailyBoard(board)) {
+    return domainError('GUARD_BLOCKED', 'The built-in Daily Board cannot be deleted.');
+  }
 
-  const activeBoards = workspace.boards.filter((item) => !item.archived);
-  if (!board.archived && activeBoards.length <= 1) {
+  const activeNormalBoards = getActiveNormalBoards(workspace);
+  if (!board.archived && activeNormalBoards.length <= 1) {
     return domainError(
       'GUARD_BLOCKED',
       'Cannot delete the last active board; archive it or create another board first.'
@@ -358,13 +407,13 @@ export function deleteBoard(
   }
 
   const remaining = workspace.boards.filter((item) => item.id !== board.id);
-  const remainingActive = remaining.filter((item) => !item.archived);
-  if (remainingActive.length === 0) {
+  const remainingNormalActive = remaining.filter((item) => !item.archived && !isDailyBoard(item));
+  if (remainingNormalActive.length === 0) {
     return domainError('GUARD_BLOCKED', 'Workspace must keep at least one active board.');
   }
 
   const activeBoardId =
-    workspace.activeBoardId === board.id ? remainingActive[0].id : workspace.activeBoardId;
+    workspace.activeBoardId === board.id ? remainingNormalActive[0].id : workspace.activeBoardId;
   return finalize(
     { ...workspace, activeBoardId, boards: remaining },
     { boardId: board.id, activeBoardId }
@@ -378,24 +427,32 @@ export function archiveBoard(
 ): OperationResult<{ boardId: string; activeBoardId: string; replacementBoardId: string | null }> {
   const board = findBoard(workspace, params.boardId);
   if (!board) return domainError('BOARD_NOT_FOUND', `Board not found: ${params.boardId}`);
+  if (isDailyBoard(board)) {
+    return domainError(
+      'GUARD_BLOCKED',
+      'The built-in Daily Board auto-archives daily and cannot be manually archived.'
+    );
+  }
   if (board.archived) {
     return domainError('GUARD_BLOCKED', `Board "${board.name}" is already archived.`);
   }
 
   const now = nowOf(ctx);
   const otherActive = workspace.boards.filter(
-    (item) => item.id !== board.id && !item.archived
+    (item) => item.id !== board.id && !item.archived && !isDailyBoard(item)
   );
   let replacement: Board | null = null;
   if (otherActive.length === 0) {
     replacement = {
       id: nextId(ctx, 'board'),
       name: '新看板',
+      kind: 'normal',
       createdAt: now,
       updatedAt: now,
       archived: false,
       archivedAt: null,
-      majorTasks: []
+      majorTasks: [],
+      archivedMajorTasks: []
     };
   }
 
@@ -484,6 +541,7 @@ export function addMajorTask(
     completed: false,
     collapsed: false,
     position,
+    createdAt: now,
     subtasks: []
   };
   const next = updateBoard(workspace, board.id, (current) => ({
@@ -571,7 +629,11 @@ export function toggleMajorTaskCompleted(
   const now = nowOf(ctx);
   const completed = !task.completed;
   const next = updateBoard(workspace, board.id, (current) => ({
-    ...replaceMajorTask(current, task.id, (item) => ({ ...item, completed })),
+    ...replaceMajorTask(current, task.id, (item) => ({
+      ...item,
+      completed,
+      completedAt: completed ? now : undefined
+    })),
     updatedAt: now
   }));
   return finalize(next, { boardId: board.id, majorTaskId: task.id, completed });
@@ -609,7 +671,8 @@ export function setMajorTaskCompleted(
   const next = updateBoard(workspace, board.id, (current) => ({
     ...replaceMajorTask(current, task.id, (item) => ({
       ...item,
-      completed: params.completed
+      completed: params.completed,
+      completedAt: params.completed ? now : undefined
     })),
     updatedAt: now
   }));
@@ -758,6 +821,163 @@ export function updateMajorTaskPosition(
   return finalize(next, { boardId: board.id, majorTaskId: task.id });
 }
 
+export function archiveMajorTask(
+  workspace: WorkspaceData,
+  params: { boardId?: string; majorTaskId: string },
+  ctx: OperationContext = {}
+): OperationResult<{ boardId: string; archivedTask: ArchivedMajorTask }> {
+  const boardRes = resolveBoardForEdit(workspace, params.boardId);
+  if (!boardRes.ok) return boardRes;
+  const board = boardRes.board;
+  if (isDailyBoard(board)) {
+    return domainError(
+      'GUARD_BLOCKED',
+      'Daily Board tasks auto-archive daily and cannot be archived individually.'
+    );
+  }
+  const task = findMajorTask(board, params.majorTaskId);
+  if (!task) {
+    return domainError(
+      'MAJOR_TASK_NOT_FOUND',
+      `Major task not found in board "${board.name}": ${params.majorTaskId}`
+    );
+  }
+  const progress = computeMajorTaskProgress(task);
+  if (!progress.isCompleted) {
+    return domainError(
+      'GUARD_BLOCKED',
+      `Major task "${task.title}" must be 100% completed before archiving (${progress.completed}/${progress.total}).`
+    );
+  }
+
+  const now = nowOf(ctx);
+  const existingArchived = board.archivedMajorTasks ?? [];
+  const archivedId = existingArchived.some((item) => item.id === task.id)
+    ? nextId(ctx, 'major')
+    : task.id;
+  const archivedTask: ArchivedMajorTask = {
+    id: archivedId,
+    title: task.title,
+    color: task.color,
+    ...(task.createdAt ? { createdAt: task.createdAt } : {}),
+    completedAt: task.completedAt ?? now,
+    archivedAt: now,
+    subtasks: task.subtasks.map((sub) => ({
+      id: sub.id,
+      title: sub.title,
+      completed: sub.completed,
+      ...(sub.completedAt ? { completedAt: sub.completedAt } : {})
+    }))
+  };
+
+  const next = updateBoard(workspace, board.id, (current) => ({
+    ...current,
+    updatedAt: now,
+    majorTasks: current.majorTasks.filter((item) => item.id !== task.id),
+    archivedMajorTasks: [archivedTask, ...(current.archivedMajorTasks ?? [])].sort((a, b) =>
+      b.archivedAt.localeCompare(a.archivedAt)
+    )
+  }));
+  return finalize(next, { boardId: board.id, archivedTask });
+}
+
+export function unarchiveMajorTask(
+  workspace: WorkspaceData,
+  params: { boardId?: string; archivedTaskId: string },
+  ctx: OperationContext = {}
+): OperationResult<{ boardId: string; majorTaskId: string }> {
+  const boardRes = resolveBoardForEdit(workspace, params.boardId);
+  if (!boardRes.ok) return boardRes;
+  const board = boardRes.board;
+  const archivedList = board.archivedMajorTasks ?? [];
+  const archived = archivedList.find((item) => item.id === params.archivedTaskId);
+  if (!archived) {
+    return domainError(
+      'MAJOR_TASK_NOT_FOUND',
+      `Archived major task not found in board "${board.name}": ${params.archivedTaskId}`
+    );
+  }
+
+  const now = nowOf(ctx);
+  const usedMajorIds = new Set(board.majorTasks.map((t) => t.id));
+  const usedSubIds = new Set(board.majorTasks.flatMap((t) => t.subtasks.map((s) => s.id)));
+  const restoredId = usedMajorIds.has(archived.id) ? nextId(ctx, 'major') : archived.id;
+
+  const restoredDraft: MajorTask = {
+    id: restoredId,
+    title: archived.title,
+    color: archived.color,
+    completed: archived.subtasks.length === 0 ? true : false,
+    collapsed: false,
+    position: { x: 0, y: 0 },
+    ...(archived.createdAt ? { createdAt: archived.createdAt } : {}),
+    ...(archived.completedAt ? { completedAt: archived.completedAt } : {}),
+    subtasks: archived.subtasks.map((sub) => {
+      const subId = usedSubIds.has(sub.id) ? nextId(ctx, 'sub') : sub.id;
+      usedSubIds.add(subId);
+      return {
+        id: subId,
+        title: sub.title,
+        completed: sub.completed,
+        position: { x: 0, y: 0 },
+        ...(sub.completedAt ? { completedAt: sub.completedAt } : {})
+      };
+    })
+  };
+
+  const [positioned] = layoutInsertedMajorTasks(board.majorTasks, [restoredDraft], {
+    subtaskCardWidth: workspace.subtaskCardWidth
+  });
+
+  const next = updateBoard(workspace, board.id, (current) => ({
+    ...current,
+    updatedAt: now,
+    majorTasks: [...current.majorTasks, positioned],
+    archivedMajorTasks: (current.archivedMajorTasks ?? []).filter(
+      (item) => item.id !== archived.id
+    )
+  }));
+  return finalize(next, { boardId: board.id, majorTaskId: positioned.id });
+}
+
+export function deleteArchivedMajorTask(
+  workspace: WorkspaceData,
+  params: { boardId?: string; archivedTaskId: string },
+  ctx: OperationContext = {}
+): OperationResult<{
+  boardId: string;
+  archivedTaskId: string;
+  title: string;
+  removedSubtaskCount: number;
+}> {
+  const boardRes = resolveBoardForEdit(workspace, params.boardId);
+  if (!boardRes.ok) return boardRes;
+  const board = boardRes.board;
+  const archivedList = board.archivedMajorTasks ?? [];
+  const target = archivedList.find((item) => item.id === params.archivedTaskId);
+  if (!target) {
+    return domainError(
+      'MAJOR_TASK_NOT_FOUND',
+      `Archived major task not found in board "${board.name}": ${params.archivedTaskId}`
+    );
+  }
+
+  const now = nowOf(ctx);
+  const next = updateBoard(workspace, board.id, (current) => ({
+    ...current,
+    updatedAt: now,
+    archivedMajorTasks: (current.archivedMajorTasks ?? []).filter(
+      (item) => item.id !== target.id
+    )
+  }));
+  return finalize(next, {
+    boardId: board.id,
+    archivedTaskId: target.id,
+    title: target.title,
+    removedSubtaskCount: target.subtasks.length
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Subtask operations
 // ---------------------------------------------------------------------------
@@ -793,6 +1013,7 @@ export function addSubtask(
     ...replaceMajorTask(current, parent.id, (item) => ({
       ...item,
       collapsed: false,
+      completedAt: undefined,
       subtasks: [...item.subtasks, subtask]
     })),
     updatedAt: now
@@ -878,12 +1099,19 @@ export function setSubtaskCompleted(
   }
   const now = nowOf(ctx);
   const next = updateBoard(workspace, board.id, (current) => ({
-    ...replaceMajorTask(current, parent.id, (item) => ({
-      ...item,
-      subtasks: item.subtasks.map((sub) =>
-        sub.id === subtask.id ? { ...sub, completed } : sub
-      )
-    })),
+    ...replaceMajorTask(current, parent.id, (item) => {
+      const nextSubtasks = item.subtasks.map((sub) =>
+        sub.id === subtask.id
+          ? { ...sub, completed, completedAt: completed ? now : undefined }
+          : sub
+      );
+      const allCompleted = nextSubtasks.length > 0 && nextSubtasks.every((sub) => sub.completed);
+      return {
+        ...item,
+        completedAt: allCompleted ? (item.completedAt ?? now) : undefined,
+        subtasks: nextSubtasks
+      };
+    }),
     updatedAt: now
   }));
   return finalize(next, {
@@ -951,10 +1179,18 @@ export function deleteSubtask(
   }
   const now = nowOf(ctx);
   const next = updateBoard(workspace, board.id, (current) => ({
-    ...replaceMajorTask(current, parent.id, (item) => ({
-      ...item,
-      subtasks: item.subtasks.filter((sub) => sub.id !== params.subtaskId)
-    })),
+    ...replaceMajorTask(current, parent.id, (item) => {
+      const remainingSubtasks = item.subtasks.filter((sub) => sub.id !== params.subtaskId);
+      const allCompleted =
+        remainingSubtasks.length > 0
+          ? remainingSubtasks.every((sub) => sub.completed)
+          : item.completed;
+      return {
+        ...item,
+        completedAt: allCompleted ? (item.completedAt ?? now) : undefined,
+        subtasks: remainingSubtasks
+      };
+    }),
     updatedAt: now
   }));
   return finalize(next, {

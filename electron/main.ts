@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  powerMonitor,
   screen,
   shell,
   Tray,
@@ -62,6 +63,8 @@ let dataDirSwitchInProgress = false;
 let storageOperationQueue: Promise<unknown> = Promise.resolve();
 let backupTimer: ReturnType<typeof setInterval> | null = null;
 let startupBackupTimer: ReturnType<typeof setTimeout> | null = null;
+let dailyRolloverInterval: ReturnType<typeof setInterval> | null = null;
+let dailyMidnightTimeout: ReturnType<typeof setTimeout> | null = null;
 const aiService = new AiService();
 
 /**
@@ -81,6 +84,15 @@ function runStorageExclusive<T>(task: () => Promise<T>): Promise<T> {
 
 function runHostExclusive<T>(task: () => Promise<T>): Promise<T> {
   return controlServer ? controlServer.runExclusive(task) : task();
+}
+
+/**
+ * Enforces the single lock acquisition order across the main process:
+ *   storageOperationQueue -> controlServer.hostQueue -> service.writeQueue
+ * Never acquire `runHostExclusive` outside `runStorageExclusive`.
+ */
+function runMainExclusive<T>(task: () => Promise<T>): Promise<T> {
+  return runStorageExclusive(() => runHostExclusive(task));
 }
 
 function normalizeForCompare(pathValue: string): string {
@@ -134,6 +146,63 @@ function clearBackupTimers(): void {
     clearTimeout(startupBackupTimer);
     startupBackupTimer = null;
   }
+}
+
+function clearDailyRolloverTimers(): void {
+  if (dailyRolloverInterval) {
+    clearInterval(dailyRolloverInterval);
+    dailyRolloverInterval = null;
+  }
+  if (dailyMidnightTimeout) {
+    clearTimeout(dailyMidnightTimeout);
+    dailyMidnightTimeout = null;
+  }
+}
+
+async function checkDailyRolloverAndNotify(): Promise<void> {
+  if (!storageManager || dataDirSwitchInProgress) return;
+  try {
+    const result = await runMainExclusive(() =>
+      storageManager.getService().rolloverDailyIfNeeded()
+    );
+    if (result.rolledOver) {
+      updateTrayTooltip(result.workspace);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        const update: WorkspaceExternalUpdate = {
+          workspace: result.workspace,
+          revision: result.revision,
+          source: 'daily-rollover',
+          op: 'daily.rollover'
+        };
+        mainWindow.webContents.send('workspace:externalUpdated', update);
+      }
+    }
+  } catch (error) {
+    console.error('Daily rollover check failed:', error);
+  }
+}
+
+function scheduleNextMidnightRollover(): void {
+  if (dailyMidnightTimeout) {
+    clearTimeout(dailyMidnightTimeout);
+    dailyMidnightTimeout = null;
+  }
+  const now = new Date();
+  const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1, 0);
+  const delayMs = Math.max(1000, nextMidnight.getTime() - now.getTime());
+  dailyMidnightTimeout = setTimeout(() => {
+    void checkDailyRolloverAndNotify().finally(() => {
+      scheduleNextMidnightRollover();
+    });
+  }, delayMs);
+}
+
+function startDailyRolloverScheduler(): void {
+  clearDailyRolloverTimers();
+  scheduleNextMidnightRollover();
+  dailyRolloverInterval = setInterval(() => {
+    void checkDailyRolloverAndNotify();
+  }, 60_000);
 }
 
 async function runScheduledBackup(): Promise<void> {
@@ -535,8 +604,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'storage:updateConfig',
     async (_event, request: UpdateStorageConfigRequest): Promise<UpdateStorageConfigResult> => {
-      return runStorageExclusive(() =>
-        runHostExclusive(async () => {
+      return runMainExclusive(async () => {
           const rawDir = request.dataDir.trim();
           const targetDataDir = rawDir ? resolve(rawDir) : resolve(configRootPath);
           const currentDataDir = storageManager.getActiveDataDir();
@@ -629,8 +697,7 @@ function registerIpcHandlers(): void {
               dataDirSwitchInProgress = false;
             }
           }
-        })
-      );
+      });
     }
   );
 
@@ -691,9 +758,12 @@ function registerIpcHandlers(): void {
       runtimeFile: join(configRootPath, 'runtime.json'),
       commands: [
         'todograph.exe status --json',
+        'todograph.exe daily show --json',
+        'todograph.exe daily stats --range 30d --json',
         'todograph.exe board list --json',
         'todograph.exe task list --board "看板名" --json',
         'todograph.exe task add "新任务" --board "看板名" --json',
+        'todograph.exe task archive "任务名" --board "看板名" --json',
         'todograph.exe task copy "任务名" --new-board "副本看板" --json',
         'todograph.exe undo --json'
       ]
@@ -758,6 +828,10 @@ function createWindow(): void {
       });
   });
 
+  mainWindow.on('focus', () => {
+    void checkDailyRolloverAndNotify();
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -819,7 +893,7 @@ if (gotSingleInstanceLock) {
           const update: WorkspaceExternalUpdate = {
             workspace,
             revision,
-            source: 'cli',
+            source: op === 'daily.rollover' ? 'daily-rollover' : 'cli',
             ...(op ? { op } : {})
           };
           mainWindow.webContents.send('workspace:externalUpdated', update);
@@ -838,6 +912,12 @@ if (gotSingleInstanceLock) {
     createTray();
     createWindow();
     rescheduleBackupTimer(true);
+    startDailyRolloverScheduler();
+
+    powerMonitor.on('resume', () => {
+      void checkDailyRolloverAndNotify();
+      scheduleNextMidnightRollover();
+    });
 
     app.on('activate', () => {
       showFromTray();
@@ -847,6 +927,7 @@ if (gotSingleInstanceLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     clearBackupTimers();
+    clearDailyRolloverTimers();
     if (workspaceLockHeartbeat) {
       clearInterval(workspaceLockHeartbeat);
       workspaceLockHeartbeat = null;

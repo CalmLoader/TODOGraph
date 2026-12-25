@@ -1,10 +1,23 @@
+import {
+  createDefaultDailyBoard,
+  formatLocalDateKey,
+  isDailyBoard,
+  isValidDateKey
+} from './daily';
 import { autoLayoutMajorTasks } from './layout';
 import {
   clampSubtaskCardWidth,
   DEFAULT_SUBTASK_CARD_WIDTH,
   MAJOR_TASK_PALETTE,
   type AiSettings,
+  type ArchivedMajorTask,
+  type ArchivedSubtask,
   type Board,
+  type BoardKind,
+  type DailyArchiveMajorTaskSnapshot,
+  type DailyArchiveRecord,
+  type DailyArchiveSubtaskSnapshot,
+  type DailyWorkspaceState,
   type IdeaItem,
   type MajorTask,
   type Point,
@@ -28,18 +41,27 @@ function isValidPoint(value: unknown): value is Point {
   );
 }
 
-function validateSubtask(raw: unknown, index: number): Subtask | null {
+function optionalIsoString(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim().length > 0) {
+    return value;
+  }
+  return undefined;
+}
+
+function validateSubtask(raw: unknown): Subtask | null {
   if (!isRecord(raw)) return null;
   if (typeof raw.id !== 'string' || raw.id.trim().length === 0) return null;
   if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null;
   if (typeof raw.completed !== 'boolean') return null;
   if (!isValidPoint(raw.position)) return null;
 
+  const completedAt = optionalIsoString(raw.completedAt);
   return {
     id: raw.id,
     title: raw.title,
     completed: raw.completed,
-    position: { x: raw.position.x, y: raw.position.y }
+    position: { x: raw.position.x, y: raw.position.y },
+    ...(completedAt ? { completedAt } : {})
   };
 }
 
@@ -55,10 +77,13 @@ function validateMajorTask(raw: unknown, index: number): MajorTask | null {
 
   const subtasks: Subtask[] = [];
   for (let i = 0; i < raw.subtasks.length; i++) {
-    const validated = validateSubtask(raw.subtasks[i], i);
+    const validated = validateSubtask(raw.subtasks[i]);
     if (!validated) return null;
     subtasks.push(validated);
   }
+
+  const createdAt = optionalIsoString(raw.createdAt);
+  const completedAt = optionalIsoString(raw.completedAt);
 
   return {
     id: raw.id,
@@ -67,6 +92,51 @@ function validateMajorTask(raw: unknown, index: number): MajorTask | null {
     completed: raw.completed,
     collapsed: raw.collapsed,
     position: { x: raw.position.x, y: raw.position.y },
+    subtasks,
+    ...(createdAt ? { createdAt } : {}),
+    ...(completedAt ? { completedAt } : {})
+  };
+}
+
+function validateArchivedSubtask(raw: unknown): ArchivedSubtask | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || raw.id.trim().length === 0) return null;
+  if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null;
+  if (typeof raw.completed !== 'boolean') return null;
+  const completedAt = optionalIsoString(raw.completedAt);
+  return {
+    id: raw.id,
+    title: raw.title,
+    completed: raw.completed,
+    ...(completedAt ? { completedAt } : {})
+  };
+}
+
+function validateArchivedMajorTask(raw: unknown, index: number): ArchivedMajorTask | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || raw.id.trim().length === 0) return null;
+  if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null;
+  if (typeof raw.color !== 'string' || raw.color.trim().length === 0) return null;
+  if (typeof raw.archivedAt !== 'string' || raw.archivedAt.trim().length === 0) return null;
+  if (!Array.isArray(raw.subtasks)) return null;
+
+  const subtasks: ArchivedSubtask[] = [];
+  for (const item of raw.subtasks) {
+    const validated = validateArchivedSubtask(item);
+    if (!validated) return null;
+    subtasks.push(validated);
+  }
+
+  const createdAt = optionalIsoString(raw.createdAt);
+  const completedAt = optionalIsoString(raw.completedAt);
+
+  return {
+    id: raw.id,
+    title: raw.title,
+    color: raw.color || MAJOR_TASK_PALETTE[index % MAJOR_TASK_PALETTE.length],
+    ...(createdAt ? { createdAt } : {}),
+    ...(completedAt ? { completedAt } : {}),
+    archivedAt: raw.archivedAt,
     subtasks
   };
 }
@@ -78,6 +148,8 @@ function validateBoard(raw: unknown): Board | null {
   if (typeof raw.createdAt !== 'string' || typeof raw.updatedAt !== 'string') return null;
   if (!Array.isArray(raw.majorTasks)) return null;
 
+  const kind: BoardKind = raw.kind === 'daily' ? 'daily' : 'normal';
+
   const majorTasks: MajorTask[] = [];
   for (let i = 0; i < raw.majorTasks.length; i++) {
     const validated = validateMajorTask(raw.majorTasks[i], i);
@@ -85,7 +157,20 @@ function validateBoard(raw: unknown): Board | null {
     majorTasks.push(validated);
   }
 
-  const archived = typeof raw.archived === 'boolean' ? raw.archived : false;
+  let archivedMajorTasks: ArchivedMajorTask[] = [];
+  if (raw.archivedMajorTasks !== undefined) {
+    if (!Array.isArray(raw.archivedMajorTasks)) return null;
+    for (let i = 0; i < raw.archivedMajorTasks.length; i++) {
+      const validated = validateArchivedMajorTask(raw.archivedMajorTasks[i], i);
+      if (!validated) return null;
+      archivedMajorTasks.push(validated);
+    }
+  }
+  if (kind === 'daily') {
+    archivedMajorTasks = [];
+  }
+
+  const archived = kind === 'daily' ? false : typeof raw.archived === 'boolean' ? raw.archived : false;
   const archivedAt =
     archived && typeof raw.archivedAt === 'string' && raw.archivedAt.trim().length > 0
       ? raw.archivedAt
@@ -94,11 +179,125 @@ function validateBoard(raw: unknown): Board | null {
   return {
     id: raw.id,
     name: raw.name,
+    kind,
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     archived,
     archivedAt,
+    majorTasks,
+    archivedMajorTasks
+  };
+}
+
+function validateDailySubtaskSnapshot(raw: unknown): DailyArchiveSubtaskSnapshot | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || raw.id.trim().length === 0) return null;
+  if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null;
+  if (typeof raw.completed !== 'boolean') return null;
+  const completedAt = optionalIsoString(raw.completedAt);
+  return {
+    id: raw.id,
+    title: raw.title,
+    completed: raw.completed,
+    ...(completedAt ? { completedAt } : {})
+  };
+}
+
+function validateDailyMajorSnapshot(
+  raw: unknown,
+  index: number
+): DailyArchiveMajorTaskSnapshot | null {
+  if (!isRecord(raw)) return null;
+  if (typeof raw.id !== 'string' || raw.id.trim().length === 0) return null;
+  if (typeof raw.title !== 'string' || raw.title.trim().length === 0) return null;
+  if (typeof raw.color !== 'string' || raw.color.trim().length === 0) return null;
+  if (typeof raw.completed !== 'boolean') return null;
+  if (!Array.isArray(raw.subtasks)) return null;
+
+  const subtasks: DailyArchiveSubtaskSnapshot[] = [];
+  for (const item of raw.subtasks) {
+    const validated = validateDailySubtaskSnapshot(item);
+    if (!validated) return null;
+    subtasks.push(validated);
+  }
+  const completedAt = optionalIsoString(raw.completedAt);
+
+  return {
+    id: raw.id,
+    title: raw.title,
+    color: raw.color || MAJOR_TASK_PALETTE[index % MAJOR_TASK_PALETTE.length],
+    completed: raw.completed,
+    ...(completedAt ? { completedAt } : {}),
+    subtasks
+  };
+}
+
+function validateDailyRecord(raw: unknown): DailyArchiveRecord | null {
+  if (!isRecord(raw)) return null;
+  if (!isValidDateKey(raw.date)) return null;
+  if (typeof raw.archivedAt !== 'string' || raw.archivedAt.trim().length === 0) return null;
+  if (
+    typeof raw.completed !== 'number' ||
+    !Number.isFinite(raw.completed) ||
+    raw.completed < 0
+  ) {
+    return null;
+  }
+  if (typeof raw.total !== 'number' || !Number.isFinite(raw.total) || raw.total < 0) {
+    return null;
+  }
+  if (
+    typeof raw.percentage !== 'number' ||
+    !Number.isFinite(raw.percentage) ||
+    raw.percentage < 0 ||
+    raw.percentage > 100
+  ) {
+    return null;
+  }
+  if (!Array.isArray(raw.majorTasks)) return null;
+
+  const majorTasks: DailyArchiveMajorTaskSnapshot[] = [];
+  for (let i = 0; i < raw.majorTasks.length; i++) {
+    const validated = validateDailyMajorSnapshot(raw.majorTasks[i], i);
+    if (!validated) return null;
+    majorTasks.push(validated);
+  }
+
+  return {
+    date: raw.date,
+    archivedAt: raw.archivedAt,
+    completed: Math.round(raw.completed),
+    total: Math.round(raw.total),
+    percentage: Math.round(raw.percentage),
     majorTasks
+  };
+}
+
+function validateDailyState(
+  raw: unknown,
+  fallbackDateKey: string
+): DailyWorkspaceState | null {
+  if (raw === undefined) {
+    return {
+      activeDate: fallbackDateKey,
+      records: []
+    };
+  }
+  if (!isRecord(raw)) return null;
+  if (!isValidDateKey(raw.activeDate)) return null;
+  if (!Array.isArray(raw.records)) return null;
+
+  const byDate = new Map<string, DailyArchiveRecord>();
+  for (const item of raw.records) {
+    const record = validateDailyRecord(item);
+    if (!record) return null;
+    byDate.set(record.date, record);
+  }
+
+  const records = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  return {
+    activeDate: raw.activeDate,
+    records
   };
 }
 
@@ -121,8 +320,78 @@ function validateIdeas(raw: unknown): IdeaItem[] | null {
   return ideas;
 }
 
+function normalizeBoardsWithDaily(
+  boards: Board[],
+  subtaskCardWidth: number
+): Board[] {
+  let seenDaily = false;
+  const normalized = boards.map((board) => {
+    if (isDailyBoard(board)) {
+      if (!seenDaily) {
+        seenDaily = true;
+        return {
+          ...board,
+          kind: 'daily' as const,
+          archived: false,
+          archivedAt: null,
+          archivedMajorTasks: []
+        };
+      }
+      return {
+        ...board,
+        kind: 'normal' as const
+      };
+    }
+    return board;
+  });
+
+  // Ensure at least one normal board is unarchived
+  const normalBoards = normalized.filter((b) => !isDailyBoard(b));
+  if (normalBoards.length > 0 && normalBoards.every((b) => b.archived)) {
+    const firstNormalIndex = normalized.findIndex((b) => !isDailyBoard(b));
+    if (firstNormalIndex >= 0) {
+      normalized[firstNormalIndex] = {
+        ...normalized[firstNormalIndex],
+        archived: false,
+        archivedAt: null
+      };
+    }
+  }
+
+  if (!seenDaily) {
+    // Anchor timestamp deterministically to existing board data so revision hashing
+    // stays pure and deterministic on legacy workspace payloads.
+    const anchorNow = normalized[0]?.createdAt ?? new Date().toISOString();
+    normalized.push(createDefaultDailyBoard(anchorNow, subtaskCardWidth));
+  }
+
+  return normalized;
+}
+
+function resolveValidatedActiveBoardId(boards: Board[], rawActiveBoardId: unknown): string {
+  const activeBoards = boards.filter((b) => !b.archived);
+  if (
+    typeof rawActiveBoardId === 'string' &&
+    activeBoards.some((b) => b.id === rawActiveBoardId)
+  ) {
+    return rawActiveBoardId;
+  }
+  const firstNormalActive = activeBoards.find((b) => !isDailyBoard(b));
+  return (firstNormalActive ?? activeBoards[0]).id;
+}
+
+export interface WorkspaceValidationOptions {
+  /**
+   * Local calendar date key (`YYYY-MM-DD`) used when upgrading a legacy payload
+   * that has no `daily` field. Callers with an injected clock should pass
+   * `formatLocalDateKey(now)` for deterministic behavior.
+   */
+  fallbackDateKey?: string;
+}
+
 export function validateWorkspaceData(
-  raw: unknown
+  raw: unknown,
+  options: WorkspaceValidationOptions = {}
 ): { ok: true; data: WorkspaceData } | { ok: false; error: string } {
   if (!isRecord(raw)) {
     return { ok: false, error: 'Workspace root must be a JSON object.' };
@@ -137,13 +406,13 @@ export function validateWorkspaceData(
     return { ok: false, error: 'Workspace must contain at least one board.' };
   }
 
-  const boards: Board[] = [];
+  const parsedBoards: Board[] = [];
   for (const item of raw.boards) {
     const board = validateBoard(item);
     if (!board) {
       return { ok: false, error: 'Workspace contains an invalid board or task entry.' };
     }
-    boards.push(board);
+    parsedBoards.push(board);
   }
 
   const ideas = validateIdeas(raw.ideas);
@@ -151,20 +420,21 @@ export function validateWorkspaceData(
     return { ok: false, error: 'Workspace contains invalid idea pool entries.' };
   }
 
-  if (boards.every((b) => b.archived)) {
-    boards[0] = { ...boards[0], archived: false, archivedAt: null };
-  }
-
-  const activeBoards = boards.filter((b) => !b.archived);
-  const activeBoardId =
-    typeof raw.activeBoardId === 'string' && activeBoards.some((b) => b.id === raw.activeBoardId)
-      ? raw.activeBoardId
-      : activeBoards[0].id;
-
   const subtaskCardWidth =
     typeof raw.subtaskCardWidth === 'number'
       ? clampSubtaskCardWidth(raw.subtaskCardWidth)
       : DEFAULT_SUBTASK_CARD_WIDTH;
+
+  const boards = normalizeBoardsWithDaily(parsedBoards, subtaskCardWidth);
+  const daily = validateDailyState(
+    raw.daily,
+    options.fallbackDateKey ?? formatLocalDateKey(new Date())
+  );
+  if (!daily) {
+    return { ok: false, error: 'Workspace contains invalid daily board archive state.' };
+  }
+
+  const activeBoardId = resolveValidatedActiveBoardId(boards, raw.activeBoardId);
 
   return {
     ok: true,
@@ -174,7 +444,8 @@ export function validateWorkspaceData(
       theme: raw.theme,
       subtaskCardWidth,
       boards,
-      ideas
+      ideas,
+      daily
     }
   };
 }
@@ -190,10 +461,11 @@ export function createWorkspaceBackup(
     boards: workspace.boards.map((board) => ({
       id: board.id,
       name: board.name,
+      kind: isDailyBoard(board) ? 'daily' : 'normal',
       createdAt: board.createdAt,
       updatedAt: board.updatedAt,
-      archived: Boolean(board.archived),
-      archivedAt: board.archived ? (board.archivedAt ?? null) : null,
+      archived: isDailyBoard(board) ? false : Boolean(board.archived),
+      archivedAt: !isDailyBoard(board) && board.archived ? (board.archivedAt ?? null) : null,
       majorTasks: board.majorTasks.map((mt) => ({
         id: mt.id,
         title: mt.title,
@@ -201,26 +473,73 @@ export function createWorkspaceBackup(
         completed: mt.completed,
         collapsed: mt.collapsed,
         position: { x: mt.position.x, y: mt.position.y },
+        ...(mt.createdAt ? { createdAt: mt.createdAt } : {}),
+        ...(mt.completedAt ? { completedAt: mt.completedAt } : {}),
         subtasks: mt.subtasks.map((st) => ({
           id: st.id,
           title: st.title,
           completed: st.completed,
-          position: { x: st.position.x, y: st.position.y }
+          position: { x: st.position.x, y: st.position.y },
+          ...(st.completedAt ? { completedAt: st.completedAt } : {})
         }))
-      }))
+      })),
+      archivedMajorTasks: isDailyBoard(board)
+        ? []
+        : (board.archivedMajorTasks ?? []).map((amt) => ({
+            id: amt.id,
+            title: amt.title,
+            color: amt.color,
+            ...(amt.createdAt ? { createdAt: amt.createdAt } : {}),
+            ...(amt.completedAt ? { completedAt: amt.completedAt } : {}),
+            archivedAt: amt.archivedAt,
+            subtasks: amt.subtasks.map((st) => ({
+              id: st.id,
+              title: st.title,
+              completed: st.completed,
+              ...(st.completedAt ? { completedAt: st.completedAt } : {})
+            }))
+          }))
     })),
     ideas: (workspace.ideas ?? []).map((idea) => ({
       id: idea.id,
       content: idea.content,
       createdAt: idea.createdAt,
       updatedAt: idea.updatedAt
-    }))
+    })),
+    ...(workspace.daily
+      ? {
+          daily: {
+            activeDate: workspace.daily.activeDate,
+            records: workspace.daily.records.map((rec) => ({
+              date: rec.date,
+              archivedAt: rec.archivedAt,
+              completed: rec.completed,
+              total: rec.total,
+              percentage: rec.percentage,
+              majorTasks: rec.majorTasks.map((mt) => ({
+                id: mt.id,
+                title: mt.title,
+                color: mt.color,
+                completed: mt.completed,
+                ...(mt.completedAt ? { completedAt: mt.completedAt } : {}),
+                subtasks: mt.subtasks.map((st) => ({
+                  id: st.id,
+                  title: st.title,
+                  completed: st.completed,
+                  ...(st.completedAt ? { completedAt: st.completedAt } : {})
+                }))
+              }))
+            }))
+          }
+        }
+      : {})
   };
 }
 
 export function validateAndConvertBackup(
   raw: unknown,
-  fallbackTheme: ThemeMode = 'dark'
+  fallbackTheme: ThemeMode = 'dark',
+  options: WorkspaceValidationOptions = {}
 ): { ok: true; data: WorkspaceData } | { ok: false; error: string } {
   if (!isRecord(raw)) {
     return { ok: false, error: '备份文件格式无效：根节点必须是 JSON 对象。' };
@@ -232,29 +551,19 @@ export function validateAndConvertBackup(
     return { ok: false, error: '备份文件必须至少包含一个有效看板。' };
   }
 
-  const boards: Board[] = [];
+  const parsedBoards: Board[] = [];
   for (const item of raw.boards) {
     const board = validateBoard(item);
     if (!board) {
       return { ok: false, error: '备份文件包含结构不完整的看板或任务节点。' };
     }
-    boards.push(board);
+    parsedBoards.push(board);
   }
 
   const ideas = validateIdeas(raw.ideas);
   if (!ideas) {
     return { ok: false, error: '备份文件包含结构不完整的灵感池条目。' };
   }
-
-  if (boards.every((b) => b.archived)) {
-    boards[0] = { ...boards[0], archived: false, archivedAt: null };
-  }
-
-  const activeBoards = boards.filter((b) => !b.archived);
-  const activeBoardId =
-    typeof raw.activeBoardId === 'string' && activeBoards.some((b) => b.id === raw.activeBoardId)
-      ? raw.activeBoardId
-      : activeBoards[0].id;
 
   const theme: ThemeMode =
     raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : fallbackTheme;
@@ -264,6 +573,17 @@ export function validateAndConvertBackup(
       ? clampSubtaskCardWidth(raw.subtaskCardWidth)
       : DEFAULT_SUBTASK_CARD_WIDTH;
 
+  const boards = normalizeBoardsWithDaily(parsedBoards, subtaskCardWidth);
+  const daily = validateDailyState(
+    raw.daily,
+    options.fallbackDateKey ?? formatLocalDateKey(new Date())
+  );
+  if (!daily) {
+    return { ok: false, error: '备份文件包含无效的每日看板归档数据。' };
+  }
+
+  const activeBoardId = resolveValidatedActiveBoardId(boards, raw.activeBoardId);
+
   return {
     ok: true,
     data: {
@@ -272,7 +592,8 @@ export function validateAndConvertBackup(
       theme,
       subtaskCardWidth,
       boards,
-      ideas
+      ideas,
+      daily
     }
   };
 }
@@ -297,18 +618,21 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
       completed: false,
       collapsed: false,
       position: { x: 0, y: 0 },
+      createdAt: now,
       subtasks: [
         {
           id: 'starter-s1',
           title: '点击左侧复选框勾选完成此小任务',
           completed: true,
-          position: { x: 0, y: 0 }
+          position: { x: 0, y: 0 },
+          completedAt: now
         },
         {
           id: 'starter-s2',
           title: '观察左侧圆形总进度条实时变化',
           completed: true,
-          position: { x: 0, y: 0 }
+          position: { x: 0, y: 0 },
+          completedAt: now
         },
         {
           id: 'starter-s3',
@@ -325,6 +649,7 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
       completed: false,
       collapsed: false,
       position: { x: 0, y: 0 },
+      createdAt: now,
       subtasks: [
         {
           id: 'starter-s4',
@@ -347,12 +672,14 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
       completed: false,
       collapsed: false,
       position: { x: 0, y: 0 },
+      createdAt: now,
       subtasks: [
         {
           id: 'starter-s6',
           title: '梳理优先级最高的三件事',
           completed: true,
-          position: { x: 0, y: 0 }
+          position: { x: 0, y: 0 },
+          completedAt: now
         },
         {
           id: 'starter-s7',
@@ -364,6 +691,11 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
     }
   ]);
 
+  const parsedNow = new Date(now);
+  const activeDate = Number.isNaN(parsedNow.getTime())
+    ? formatLocalDateKey(new Date())
+    : formatLocalDateKey(parsedNow);
+
   return {
     schemaVersion: 1,
     activeBoardId: 'starter-board',
@@ -373,12 +705,15 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
       {
         id: 'starter-board',
         name: '欢迎使用 TODOGraph',
+        kind: 'normal',
         createdAt: now,
         updatedAt: now,
         archived: false,
         archivedAt: null,
-        majorTasks: starterTasks
-      }
+        majorTasks: starterTasks,
+        archivedMajorTasks: []
+      },
+      createDefaultDailyBoard(now, DEFAULT_SUBTASK_CARD_WIDTH)
     ],
     ideas: [
       {
@@ -387,6 +722,10 @@ export function createStarterWorkspace(now: string = new Date().toISOString()): 
         createdAt: now,
         updatedAt: now
       }
-    ]
+    ],
+    daily: {
+      activeDate,
+      records: []
+    }
   };
 }

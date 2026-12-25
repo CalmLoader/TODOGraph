@@ -14,6 +14,7 @@ import { Check, LayoutGrid, Lightbulb, Maximize2, Plus, X } from 'lucide-react';
 import type { Point } from '../../domain/types';
 import { getActiveBoard, useAppStore } from '../../store/useAppStore';
 import { CanvasControls } from './CanvasControls';
+import { DailyFloatingHud } from './DailyFloatingHud';
 import { MajorTaskNode, type MajorFlowNode } from './MajorTaskNode';
 import { SubtaskNode, type SubtaskFlowNode } from './SubtaskNode';
 
@@ -459,18 +460,23 @@ function TaskGraphCanvasInner() {
         </div>
       )}
 
-      {!isIdeaPoolOpen && (
-        <button
-          type="button"
-          className="canvas-idea-trigger"
-          onClick={() => setIdeaPoolOpen(true)}
-          title="展开灵感池记录编辑区"
-        >
-          <Lightbulb size={15} style={{ color: 'var(--warning)' }} />
-          <span>灵感池</span>
-          <span className="major-ratio-badge">{ideaCount}</span>
-        </button>
-      )}
+      <div className="canvas-top-right-dock">
+        {!isIdeaPoolOpen && (
+          <div className="canvas-top-right-row">
+            <button
+              type="button"
+              className="canvas-idea-trigger"
+              onClick={() => setIdeaPoolOpen(true)}
+              title="展开灵感池记录编辑区"
+            >
+              <Lightbulb size={15} style={{ color: 'var(--warning)' }} />
+              <span>灵感池</span>
+              <span className="major-ratio-badge">{ideaCount}</span>
+            </button>
+          </div>
+        )}
+        <DailyFloatingHud />
+      </div>
 
       <CanvasControls
         onZoomOut={() => void rf.zoomOut({ duration: 180 })}

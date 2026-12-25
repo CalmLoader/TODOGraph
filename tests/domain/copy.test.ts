@@ -191,7 +191,7 @@ describe('copyMajorTasksToBoard', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
-    expect(result.workspace.boards).toHaveLength(3);
+    expect(result.workspace.boards).toHaveLength(original.boards.length + 1);
     expect(result.workspace.activeBoardId).toBe(result.data.createdBoardId);
     const created = result.workspace.boards.find((b) => b.id === result.data.createdBoardId)!;
     expect(created.name).toBe('Copy Destination');
@@ -322,7 +322,7 @@ describe('copyBoard', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
-    expect(result.workspace.boards).toHaveLength(3);
+    expect(result.workspace.boards).toHaveLength(original.boards.length + 1);
     const created = result.workspace.boards.find((b) => b.id === result.data.createdBoardId)!;
     expect(created.name).toBe('Board A Copy');
     expect(created.archived).toBe(false);

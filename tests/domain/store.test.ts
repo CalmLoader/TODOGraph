@@ -4,8 +4,9 @@ import { createStarterWorkspace } from '../../src/domain/validation';
 import {
   createAppStore,
   getActiveBoard,
-  getActiveBoards,
-  getArchivedBoards
+  getActiveNormalBoards,
+  getArchivedBoards,
+  getDailyBoard
 } from '../../src/store/useAppStore';
 
 function createMockApi(): {
@@ -119,10 +120,10 @@ describe('useAppStore', () => {
 
     const firstId = store.getState().workspace.boards[0].id;
     store.getState().deleteBoard(firstId);
-    expect(store.getState().workspace.boards).toHaveLength(1);
+    expect(getActiveNormalBoards(store.getState().workspace)).toHaveLength(1);
 
     store.getState().createBoard('新项目看板');
-    expect(store.getState().workspace.boards).toHaveLength(2);
+    expect(getActiveNormalBoards(store.getState().workspace)).toHaveLength(2);
     const secondId = store.getState().workspace.activeBoardId;
     expect(secondId).not.toBe(firstId);
 
@@ -130,7 +131,7 @@ describe('useAppStore', () => {
     expect(getActiveBoard(store.getState().workspace).name).toBe('重命名看板');
 
     store.getState().deleteBoard(secondId);
-    expect(store.getState().workspace.boards).toHaveLength(1);
+    expect(getActiveNormalBoards(store.getState().workspace)).toHaveLength(1);
     expect(store.getState().workspace.activeBoardId).toBe(firstId);
   });
 
@@ -376,23 +377,23 @@ describe('useAppStore', () => {
     // Archiving the only active board automatically creates a fresh active replacement board
     store.getState().archiveBoard(starterId);
     expect(getArchivedBoards(store.getState().workspace).map((b) => b.id)).toEqual([starterId]);
-    expect(getActiveBoards(store.getState().workspace)).toHaveLength(1);
+    expect(getActiveNormalBoards(store.getState().workspace)).toHaveLength(1);
     const replacementId = getActiveBoard(store.getState().workspace).id;
     expect(replacementId).not.toBe(starterId);
 
     // Cannot delete the sole remaining active board
     store.getState().deleteBoard(replacementId);
-    expect(getActiveBoards(store.getState().workspace)).toHaveLength(1);
+    expect(getActiveNormalBoards(store.getState().workspace)).toHaveLength(1);
 
     // Restore archived starter board and switch to it
     store.getState().unarchiveBoard(starterId, true);
     expect(getArchivedBoards(store.getState().workspace)).toHaveLength(0);
-    expect(getActiveBoards(store.getState().workspace)).toHaveLength(2);
+    expect(getActiveNormalBoards(store.getState().workspace)).toHaveLength(2);
     expect(getActiveBoard(store.getState().workspace).id).toBe(starterId);
 
     // Archive starter again while replacement exists -> switches to replacement without creating another board
     store.getState().archiveBoard(starterId);
-    expect(getActiveBoards(store.getState().workspace)).toHaveLength(1);
+    expect(getActiveNormalBoards(store.getState().workspace)).toHaveLength(1);
     expect(getActiveBoard(store.getState().workspace).id).toBe(replacementId);
     expect(getArchivedBoards(store.getState().workspace)).toHaveLength(1);
 
@@ -750,5 +751,53 @@ describe('useAppStore', () => {
     expect(store.getState().revision).toBe('rev-restored');
     expect(store.getState().notice?.kind).toBe('warning');
     expect(store.getState().notice?.message).toContain('回滚或恢复');
+  });
+
+  it('supports daily HUD toggling without switching boards, daily board navigation, major task archiving, and archive center tabs', async () => {
+    const { api } = createMockApi();
+    const store = createAppStore(() => api, 0);
+    await store.getState().hydrate();
+
+    const starterId = store.getState().workspace.activeBoardId;
+    const daily = getDailyBoard(store.getState().workspace)!;
+    const sportMajor = daily.majorTasks[0];
+    const walkSub = sportMajor.subtasks[0];
+
+    // Toggle daily subtask while staying on the normal starter board
+    store.getState().toggleDailySubtaskCompleted(sportMajor.id, walkSub.id);
+    expect(store.getState().workspace.activeBoardId).toBe(starterId);
+    expect(
+      getDailyBoard(store.getState().workspace)!.majorTasks[0].subtasks[0].completed
+    ).toBe(true);
+
+    // Switch into Daily Board
+    store.getState().switchToDailyBoard();
+    expect(store.getState().workspace.activeBoardId).toBe(daily.id);
+
+    // Switch back to starter board and test strict 100%-completion major task archiving
+    store.getState().switchBoard(starterId);
+    const taskId = store.getState().addMajorTask('可归档大任务')!;
+    expect(store.getState().archiveMajorTask(taskId)).toBe(false);
+    expect(store.getState().notice?.kind).toBe('warning');
+
+    store.getState().toggleMajorTaskCompleted(taskId);
+    expect(store.getState().archiveMajorTask(taskId)).toBe(true);
+    expect(getActiveBoard(store.getState().workspace).archivedMajorTasks).toHaveLength(1);
+
+    // Open Archive Center directly on timeline tab for active board
+    store.getState().openArchiveCenter('timeline', starterId);
+    expect(store.getState().isArchivedBoardsOpen).toBe(true);
+    expect(store.getState().archiveCenterTab).toBe('timeline');
+    expect(store.getState().archiveTimelineBoardId).toBe(starterId);
+
+    // Restore and re-archive, then delete via confirmation flow
+    expect(store.getState().unarchiveMajorTask(starterId, taskId)).toBe(true);
+    expect(getActiveBoard(store.getState().workspace).archivedMajorTasks).toHaveLength(0);
+    expect(store.getState().archiveMajorTask(taskId)).toBe(true);
+
+    store.getState().requestDeleteArchivedMajorTask(starterId, taskId);
+    expect(store.getState().pendingDelete?.kind).toBe('archivedMajor');
+    store.getState().confirmPendingDelete();
+    expect(getActiveBoard(store.getState().workspace).archivedMajorTasks).toHaveLength(0);
   });
 });

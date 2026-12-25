@@ -14,11 +14,14 @@ export interface IdeaItem {
   updatedAt: string;
 }
 
+export type BoardKind = 'normal' | 'daily';
+
 export interface Subtask {
   id: string;
   title: string;
   completed: boolean;
   position: Point;
+  completedAt?: string | null;
 }
 
 export interface MajorTask {
@@ -30,16 +33,70 @@ export interface MajorTask {
   collapsed: boolean;
   position: Point;
   subtasks: Subtask[];
+  createdAt?: string;
+  completedAt?: string | null;
+}
+
+export interface ArchivedSubtask {
+  id: string;
+  title: string;
+  completed: boolean;
+  completedAt?: string | null;
+}
+
+export interface ArchivedMajorTask {
+  id: string;
+  title: string;
+  color: string;
+  createdAt?: string;
+  completedAt?: string | null;
+  archivedAt: string;
+  subtasks: ArchivedSubtask[];
+}
+
+export interface DailyArchiveSubtaskSnapshot {
+  id: string;
+  title: string;
+  completed: boolean;
+  completedAt?: string | null;
+}
+
+export interface DailyArchiveMajorTaskSnapshot {
+  id: string;
+  title: string;
+  color: string;
+  completed: boolean;
+  completedAt?: string | null;
+  subtasks: DailyArchiveSubtaskSnapshot[];
+}
+
+export interface DailyArchiveRecord {
+  /** Local calendar date YYYY-MM-DD */
+  date: string;
+  /** ISO timestamp when archived */
+  archivedAt: string;
+  completed: number;
+  total: number;
+  percentage: number;
+  majorTasks: DailyArchiveMajorTaskSnapshot[];
+}
+
+export interface DailyWorkspaceState {
+  /** Current active local calendar date YYYY-MM-DD */
+  activeDate: string;
+  records: DailyArchiveRecord[];
 }
 
 export interface Board {
   id: string;
   name: string;
+  kind?: BoardKind;
   createdAt: string;
   updatedAt: string;
   archived?: boolean;
   archivedAt?: string | null;
   majorTasks: MajorTask[];
+  archivedMajorTasks?: ArchivedMajorTask[];
 }
 
 export const DEFAULT_SUBTASK_CARD_WIDTH = 360;
@@ -131,6 +188,7 @@ export interface WorkspaceData {
   subtaskCardWidth: number;
   boards: Board[];
   ideas: IdeaItem[];
+  daily?: DailyWorkspaceState;
 }
 
 export interface WorkspaceBackup {
@@ -139,6 +197,7 @@ export interface WorkspaceBackup {
   activeBoardId: string;
   boards: Board[];
   ideas: IdeaItem[];
+  daily?: DailyWorkspaceState;
 }
 
 export interface AiSettings {
@@ -166,6 +225,8 @@ export interface WorkspaceLoadResult {
   workspace: WorkspaceData;
   /** Deterministic content-derived revision of the loaded workspace. */
   revision: string;
+  /** True when loading performed a local-midnight Daily Board catch-up rollover. */
+  rolledOver?: boolean;
   recoveredFromCorrupt?: boolean;
   corruptBackupPath?: string;
 }

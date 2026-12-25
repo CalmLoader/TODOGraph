@@ -1,7 +1,14 @@
+import {
+  computeArchivedTaskTimeline,
+  computeDailyStats,
+  type DailyStatsRange
+} from './analytics';
 import { copyBoard, copyMajorTasksToBoard } from './copy';
+import { formatLocalDateKey, getDailyBoard, isDailyBoard, isValidDateKey } from './daily';
 import { domainError, type DomainError, type RefCandidate } from './errors';
 import {
   getActiveBoard,
+  resolveArchivedMajorTaskRef,
   resolveBoardRef,
   resolveIdeaRef,
   resolveMajorTaskRef,
@@ -9,6 +16,7 @@ import {
   type OperationResult
 } from './operations';
 import * as ops from './operations';
+import { computeBoardProgress } from './progress';
 import type { Board, MajorTask, Subtask, WorkspaceData } from './types';
 
 export interface CommandRequest {
@@ -54,6 +62,9 @@ const WRITE_OPS = new Set<string>([
   'task.collapse',
   'task.reorder',
   'task.copy',
+  'task.archive',
+  'task.unarchive',
+  'task.archived.delete',
   'task.delete',
   'sub.add',
   'sub.update',
@@ -244,9 +255,11 @@ export function executeDomainCommand(
           boards: workspace.boards.map((board) => ({
             id: board.id,
             name: board.name,
+            kind: board.kind ?? 'normal',
             archived: Boolean(board.archived),
             active: board.id === activeId,
             majorTaskCount: board.majorTasks.length,
+            archivedMajorTaskCount: (board.archivedMajorTasks ?? []).length,
             subtaskCount: board.majorTasks.reduce(
               (sum, task) => sum + task.subtasks.length,
               0
@@ -374,6 +387,9 @@ export function executeDomainCommand(
       const boardRes = requireBoard(workspace, params, { defaultActive: false });
       if (!boardRes.ok) return boardRes;
       const board = boardRes.board;
+      if (isDailyBoard(board)) {
+        return domainError('GUARD_BLOCKED', 'Cannot delete the built-in Daily Board.');
+      }
       const preview = {
         kind: 'board',
         id: board.id,
@@ -924,6 +940,201 @@ export function executeDomainCommand(
       if (confirmError) return confirmError;
       const res = ops.deleteIdea(workspace, { ideaId: ideaRes.idea.id }, opCtx);
       return fromOperation(res, true, 'delete idea');
+    }
+
+    case 'daily.show': {
+      const dailyBoard = getDailyBoard(workspace);
+      if (!dailyBoard) {
+        return domainError('BOARD_NOT_FOUND', 'Daily Board not found in workspace.');
+      }
+      const progress = computeBoardProgress(dailyBoard.majorTasks);
+      const activeDate =
+        workspace.daily?.activeDate ??
+        formatLocalDateKey(opCtx.now ? new Date(opCtx.now) : new Date());
+      return {
+        ok: true,
+        workspace,
+        write: false,
+        summary: `show daily board (${activeDate})`,
+        data: {
+          date: activeDate,
+          boardId: dailyBoard.id,
+          boardName: dailyBoard.name,
+          progress: {
+            completed: progress.completed,
+            total: progress.total,
+            remaining: progress.remaining,
+            percentage: progress.percentage,
+            majorTaskCount: progress.majorTaskCount,
+            completedMajorTaskCount: progress.completedMajorTaskCount
+          },
+          majorTasks: dailyBoard.majorTasks
+        }
+      };
+    }
+
+    case 'daily.history': {
+      const allRecords = [...(workspace.daily?.records ?? [])].sort((a, b) =>
+        b.date.localeCompare(a.date)
+      );
+      if (params.date !== undefined) {
+        if (typeof params.date !== 'string' || !isValidDateKey(params.date.trim())) {
+          return domainError('INVALID_ARGUMENT', 'Date must be a valid YYYY-MM-DD calendar date.');
+        }
+        const dateKey = params.date.trim();
+        const found = allRecords.find((rec) => rec.date === dateKey);
+        if (!found) {
+          return domainError('SNAPSHOT_NOT_FOUND', `No daily archive record found for ${dateKey}.`);
+        }
+        return {
+          ok: true,
+          workspace,
+          write: false,
+          summary: `show daily archive for ${dateKey}`,
+          data: { record: found }
+        };
+      }
+
+      let limit = 30;
+      if (params.limit !== undefined) {
+        const parsedLimit =
+          typeof params.limit === 'number' ? params.limit : Number(params.limit);
+        if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+          return domainError('INVALID_ARGUMENT', 'Parameter "limit" must be a positive integer.');
+        }
+        limit = parsedLimit;
+      }
+
+      const sliced = allRecords.slice(0, limit);
+      return {
+        ok: true,
+        workspace,
+        write: false,
+        summary: `list daily history (${sliced.length}/${allRecords.length})`,
+        data: {
+          activeDate:
+            workspace.daily?.activeDate ??
+            formatLocalDateKey(opCtx.now ? new Date(opCtx.now) : new Date()),
+          totalRecords: allRecords.length,
+          records: sliced.map((rec) => ({
+            date: rec.date,
+            archivedAt: rec.archivedAt,
+            completed: rec.completed,
+            total: rec.total,
+            percentage: rec.percentage
+          }))
+        }
+      };
+    }
+
+    case 'daily.stats': {
+      const rawRange = params.range ?? '30d';
+      if (rawRange !== '7d' && rawRange !== '30d' && rawRange !== 'all') {
+        return domainError('INVALID_ARGUMENT', 'Parameter "range" must be one of: 7d, 30d, all.');
+      }
+      const todayDateKey =
+        workspace.daily?.activeDate ??
+        formatLocalDateKey(opCtx.now ? new Date(opCtx.now) : new Date());
+      const stats = computeDailyStats(workspace, {
+        range: rawRange as DailyStatsRange,
+        todayDateKey
+      });
+      return {
+        ok: true,
+        workspace,
+        write: false,
+        summary: `compute daily stats (${rawRange})`,
+        data: { stats }
+      };
+    }
+
+    case 'task.archive': {
+      const boardRes = requireBoard(workspace, params, { requireEditable: true });
+      if (!boardRes.ok) return boardRes;
+      const taskRes = resolveTaskFromParams(boardRes.board, params);
+      if (!taskRes.ok) return taskRes;
+      const res = ops.archiveMajorTask(
+        workspace,
+        { boardId: boardRes.board.id, majorTaskId: taskRes.majorTask.id },
+        opCtx
+      );
+      return fromOperation(res, true, `archive task "${taskRes.majorTask.title}"`);
+    }
+
+    case 'task.unarchive': {
+      const boardRes = requireBoard(workspace, params, { requireEditable: true });
+      if (!boardRes.ok) return boardRes;
+      const rawTask = params.task;
+      if (typeof rawTask !== 'string') {
+        return domainError('INVALID_ARGUMENT', 'An archived major task reference is required.');
+      }
+      const archivedRes = resolveArchivedMajorTaskRef(boardRes.board, rawTask);
+      if (!archivedRes.ok) return archivedRes;
+      const res = ops.unarchiveMajorTask(
+        workspace,
+        { boardId: boardRes.board.id, archivedTaskId: archivedRes.archivedTask.id },
+        opCtx
+      );
+      return fromOperation(res, true, `unarchive task "${archivedRes.archivedTask.title}"`);
+    }
+
+    case 'task.archived': {
+      if (params.all === true) {
+        if (params.board !== undefined) {
+          return domainError('INVALID_ARGUMENT', 'Specify either --board or --all, not both.');
+        }
+        const timeline = computeArchivedTaskTimeline(workspace, { boardId: 'all' });
+        return {
+          ok: true,
+          workspace,
+          write: false,
+          summary: `list archived tasks across all boards (${timeline.totalCount})`,
+          data: { timeline }
+        };
+      }
+      const boardRes = requireBoard(workspace, params);
+      if (!boardRes.ok) return boardRes;
+      const timeline = computeArchivedTaskTimeline(workspace, { boardId: boardRes.board.id });
+      return {
+        ok: true,
+        workspace,
+        write: false,
+        summary: `list archived tasks for board "${boardRes.board.name}" (${timeline.totalCount})`,
+        data: { timeline }
+      };
+    }
+
+    case 'task.archived.delete': {
+      const boardRes = requireBoard(workspace, params, { requireEditable: true });
+      if (!boardRes.ok) return boardRes;
+      const rawTask = params.task;
+      if (typeof rawTask !== 'string') {
+        return domainError('INVALID_ARGUMENT', 'An archived major task reference is required.');
+      }
+      const archivedRes = resolveArchivedMajorTaskRef(boardRes.board, rawTask);
+      if (!archivedRes.ok) return archivedRes;
+      const target = archivedRes.archivedTask;
+      const preview = {
+        kind: 'archived_major_task',
+        boardId: boardRes.board.id,
+        boardName: boardRes.board.name,
+        id: target.id,
+        title: target.title,
+        archivedAt: target.archivedAt,
+        subtaskCount: target.subtasks.length
+      };
+      const confirmError = requireConfirm(
+        request,
+        preview,
+        `Permanently deleting archived major task "${target.title}"`
+      );
+      if (confirmError) return confirmError;
+      const res = ops.deleteArchivedMajorTask(
+        workspace,
+        { boardId: boardRes.board.id, archivedTaskId: target.id },
+        opCtx
+      );
+      return fromOperation(res, true, `delete archived task "${target.title}"`);
     }
 
     case 'layout.auto': {

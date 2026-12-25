@@ -33,6 +33,12 @@ describe('workspace revision hashing', () => {
 
     // Rebuild the same data with reordered object keys at every level.
     const reordered: WorkspaceData = {
+      daily: base.daily
+        ? {
+            records: base.daily.records,
+            activeDate: base.daily.activeDate
+          }
+        : undefined,
       ideas: base.ideas.map((idea) => ({
         updatedAt: idea.updatedAt,
         createdAt: idea.createdAt,
@@ -40,13 +46,17 @@ describe('workspace revision hashing', () => {
         id: idea.id
       })),
       boards: base.boards.map((board) => ({
+        archivedMajorTasks: board.archivedMajorTasks,
         majorTasks: board.majorTasks.map((task) => ({
           subtasks: task.subtasks.map((sub) => ({
+            ...(sub.completedAt ? { completedAt: sub.completedAt } : {}),
             position: { y: sub.position.y, x: sub.position.x },
             completed: sub.completed,
             title: sub.title,
             id: sub.id
           })),
+          ...(task.completedAt ? { completedAt: task.completedAt } : {}),
+          ...(task.createdAt ? { createdAt: task.createdAt } : {}),
           position: { y: task.position.y, x: task.position.x },
           collapsed: task.collapsed,
           completed: task.completed,
@@ -54,6 +64,7 @@ describe('workspace revision hashing', () => {
           title: task.title,
           id: task.id
         })),
+        kind: board.kind,
         updatedAt: board.updatedAt,
         createdAt: board.createdAt,
         name: board.name,
